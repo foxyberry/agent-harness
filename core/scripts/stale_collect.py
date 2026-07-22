@@ -92,36 +92,55 @@ def fetch_open_issues(repo, limit):
         _fail(f"gh 출력 파싱 실패: {e}")
 
 
-def collect(repo, min_age_days, exclude_labels, limit, now=None):
-    now = now or datetime.now(timezone.utc)
-    # 제외 라벨은 대소문자 무시 정확 일치.
-    excl = {lbl.strip().lower() for lbl in exclude_labels}
-    out = []
-    for it in fetch_open_issues(repo, limit):
-        names = [lbl.get("name", "") for lbl in it.get("labels", [])]
-        if any(n.strip().lower() in excl for n in names):
-            continue  # 정책 라벨 → 후보에서 제외
+def _row(it, now):
+    """gh 이슈 dict → 우리 출력 row (라벨·나이 계산)."""
+    names = [lbl.get("name", "") for lbl in it.get("labels", [])]
+    created = _parse_iso(it.get("createdAt"))
+    updated = _parse_iso(it.get("updatedAt"))
+    return {
+        "issue": it.get("number"),
+        "title": it.get("title", ""),
+        "labels": names,
+        "age_days": (now - created).days if created else None,
+        "updated_days": (now - updated).days if updated else None,
+        "url": it.get("url", ""),
+    }
 
-        created = _parse_iso(it.get("createdAt"))
-        updated = _parse_iso(it.get("updatedAt"))
-        age_days = (now - created).days if created else None
-        updated_days = (now - updated).days if updated else None
 
-        if min_age_days is not None and (age_days is None or age_days < min_age_days):
-            continue  # 수집 범위 축소(정렬/판정 아님)
-
-        out.append({
-            "issue": it.get("number"),
-            "title": it.get("title", ""),
-            "labels": names,
-            "age_days": age_days,
-            "updated_days": updated_days,
-            "url": it.get("url", ""),
-        })
-
+def _sort_oldest_first(rows):
     # 나이 내림차순(오래된 것 먼저). age 미상은 맨 뒤로.
-    out.sort(key=lambda r: (r["age_days"] is None, -(r["age_days"] or 0)))
-    return out
+    rows.sort(key=lambda r: (r["age_days"] is None, -(r["age_days"] or 0)))
+    return rows
+
+
+def partition(repo, min_age_days, exclude_labels, limit, now=None):
+    """open 이슈를 (검토대상 후보, 정책 제외, fetched_count) 로 나눠 반환한다.
+
+    C(리포트)가 '제외 라벨 별도 표시'를 하려면 제외된 이슈도 알아야 하므로,
+    한 번의 fetch 로 둘 다 돌려준다. 둘 다 나이 내림차순.
+    fetched_count 는 gh 가 실제로 돌려준 이슈 수 — limit 도달(절단 가능) 판단용.
+    """
+    now = now or datetime.now(timezone.utc)
+    excl = {lbl.strip().lower() for lbl in exclude_labels}  # 대소문자 무시 정확 일치
+    candidates, excluded = [], []
+    fetched = fetch_open_issues(repo, limit)
+    for it in fetched:
+        row = _row(it, now)
+        # 나이 범위 필터는 분기 전에 **공통** 적용한다 — --min-age-days 는 스캔 "범위"라
+        # 후보든 정책제외든 같은 범위를 봐야 리포트가 일관된다(정렬/판정 신호 아님).
+        if min_age_days is not None and (row["age_days"] is None or row["age_days"] < min_age_days):
+            continue
+        if any(n.strip().lower() in excl for n in row["labels"]):
+            excluded.append(row)  # 정책 라벨 → 후보에서 제외(하지만 별도 보존)
+            continue
+        candidates.append(row)
+    return _sort_oldest_first(candidates), _sort_oldest_first(excluded), len(fetched)
+
+
+def collect(repo, min_age_days, exclude_labels, limit, now=None):
+    """검토 대상 후보만 반환(A 의 CLI 계약)."""
+    candidates, _, _ = partition(repo, min_age_days, exclude_labels, limit, now)
+    return candidates
 
 
 def main(argv=None):
