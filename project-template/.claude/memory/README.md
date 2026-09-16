@@ -19,6 +19,10 @@ in the same project read the same path, so both tools share it without committin
 
 The enabled examples target Kotlin/Spring. **Adapt them to your project's language and rules.**
 
+Files added to this template later do not reach a project that copied it earlier. The plugin ships
+a read-only copy of this directory as a reference; `/template-check` lists what your project lacks
+or has with different content, and changes nothing.
+
 `reflection-rules.json` also contains a `react-async-timing` starter pack that is off by
 default. Turn that pack's `enabled` to `true` only in a React project. Regex warnings are
 timing-risk *candidates*, so confirm the real scope and verify with a test that reproduces

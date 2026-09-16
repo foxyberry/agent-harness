@@ -11,9 +11,11 @@ evaporating out of someone's head six months later. The retrospective loop write
 what the folder is for; it does not restate the schema.
 
 The reason is something this very file caused. The skill used to point at this file as the
-"canonical schema", but the plugin does not ship `project-template/`. So in a project that had
+"canonical schema", but the plugin did not ship `project-template/`. So in a project that had
 not copied this pack — or had copied it before the ADR feature existed — **the canonical copy
-pointed at a file that did not exist**, and promotion was blocked (issue #132). The schema is a
+pointed at a file that did not exist**, and promotion was blocked (issue #132). The plugin now
+ships a read-only copy of this template's `.claude/memory/` for `/template-check` to compare
+against, but it is never installed into a project and is not a schema source either. The schema is a
 format the harness defines, not something that varies per project, so it has to live where it
 ships with the harness.
 
