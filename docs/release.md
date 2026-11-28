@@ -51,6 +51,16 @@ content; it is read-only.
 
 ---
 
+## 0.17.1
+
+Superseded ADRs now show their replacement in routed memory and in retrospective decision-chain
+summaries. `/memory-update` also marks replaced rows in `INDEX.md` when promoting a new ADR.
+Existing ADR index rows are not migrated automatically; future promotions follow the new convention.
+
+Both manifests are 0.17.1. **Close your Codex sessions first**, then use the update commands above.
+
+---
+
 ## 0.17.0
 
 `handoff-load` now retires the handoff it read once the pickup is reported, so the next load

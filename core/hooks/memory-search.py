@@ -56,6 +56,7 @@ from hook_io import (  # noqa: E402
     shell_command,
     trace_entry,
 )
+from adr_index import load_decisions, superseded_by, superseded_note  # noqa: E402
 
 # Total injection budget. Uses the same value as project-memory-index -- the two hooks share one
 # context, so leaving either side unbounded is the same as having no budget at all.
@@ -166,6 +167,14 @@ def main():
     output = []
     budget = MAX_INJECT_CHARS
     truncated = False
+    adr_records = []
+    adr_by_path = {}
+    replacements = {}
+    normalized_paths = [os.path.normpath(rel).replace(os.sep, "/") for rel in rel_paths]
+    if any(rel.startswith("decisions/") for rel in normalized_paths):
+        adr_records = load_decisions(memory_dir)
+        adr_by_path = {record["relpath"]: record for record in adr_records}
+        replacements = superseded_by(adr_records)
     for rel in rel_paths:
         if budget <= 0:
             truncated = True
@@ -180,7 +189,13 @@ def main():
             if len(label) >= budget:
                 truncated = True
                 break
-            room = budget - len(label)
+            normalized_rel = os.path.normpath(rel).replace(os.sep, "/")
+            adr = adr_by_path.get(normalized_rel)
+            status_note = superseded_note(adr, replacements) if adr else ""
+            room = budget - len(label) - len(status_note)
+            if room <= 0:
+                truncated = True
+                break
             try:
                 with open(path, encoding="utf-8") as f:
                     # Read only the remaining budget + 1 -- so a huge file is never loaded whole.
@@ -190,7 +205,7 @@ def main():
             if len(body) > room:
                 body = body[:room].rstrip() + f"\n[truncated: {rel[:120]} exceeds the remaining budget]"
                 truncated = True
-            chunk = label + body
+            chunk = label + status_note + body
             output.append(chunk)
             budget -= len(chunk) + 2   # the "\n\n" between entries counts too
 

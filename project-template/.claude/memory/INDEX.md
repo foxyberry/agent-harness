@@ -16,5 +16,5 @@ Configuration files:
 - `reflect-skip.json` — skip rules for retrospective-output PRs
 
 ## Decision records (ADR — decisions/, schema in the `memory-update` skill §1.6)
-Register each promoted ADR here on one line: `[<id>](decisions/<name>.md) — [chain: <chain>] <one line>`.
+Register each promoted ADR here on one line: `[<id>](decisions/<name>.md) — [chain: <chain>] <one line>`. When a newer ADR supersedes an indexed active ADR in the same chain, append `— [superseded by <new-id>](decisions/<new-name>.md)` to the older row; the newer ADR's `supersedes` field remains authoritative.
 (See `decisions/adr-EXAMPLE-*.md` for the format — that example is not a real decision, so it is not listed here.)
