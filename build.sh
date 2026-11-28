@@ -94,6 +94,7 @@ cp core/scripts/repo_identity.py plugins/harness/hooks/repo_identity.py
 # hook_io: the edit hooks (memory-search, reflection) use it for input normalization and
 # output emission. Co-located under the same convention.
 cp core/scripts/hook_io.py plugins/harness/hooks/hook_io.py
+cp core/scripts/adr_index.py plugins/harness/hooks/adr_index.py
 chmod +x plugins/harness/hooks/*.py
 {
   printf '%s\n' '{'
@@ -188,6 +189,7 @@ cp core/hooks/project-memory-index.py core/hooks/memory-search.py core/hooks/ref
 # The edit hooks import these from dirname(__file__) — ship them wherever the hooks are bundled.
 cp core/scripts/hook_io.py plugins/codex/hooks/hook_io.py
 cp core/scripts/repo_identity.py plugins/codex/hooks/repo_identity.py
+cp core/scripts/adr_index.py plugins/codex/hooks/adr_index.py
 chmod +x plugins/codex/hooks/*.py
 {
   printf '%s\n' '{'

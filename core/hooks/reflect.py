@@ -33,7 +33,12 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 from compact_transcript import compact  # noqa: E402
+from adr_index import (  # noqa: E402
+    load_decisions,
+    superseded_by,
+)
 
 # Sentinel returned by the index helpers when a project has no data yet. Both helpers return the
 # **same** string so the prompt reads consistently.
@@ -179,79 +184,47 @@ def _decisions_index(project_dir):
     absent.
     This **only reads** project data (.claude/memory/decisions/) -- no project-specific hardcoding
     goes into the engine (the harness's engine/data separation)."""
-    ddir = os.path.join(project_dir, ".claude/memory/decisions")
-    if not os.path.isdir(ddir):
-        return NONE_YET
-    rows = []  # (mtime, block)
-    for fn in os.listdir(ddir):
-        # Exclude the README (the schema document) and example ADRs (EXAMPLE) from automation input
-        # -- this stops a new project that copied the template verbatim from having its examples
-        # injected into the LLM as "real existing chains" and proposed as supersedes candidates.
-        if not fn.endswith(".md") or fn == "README.md" or "EXAMPLE" in fn.upper():
-            continue
-        fp = os.path.join(ddir, fn)
-        try:
-            head = open(fp, encoding="utf-8").read(2000)
-            mt = os.path.getmtime(fp)
-        except OSError:
-            continue
-        parts = head.split("---", 2)
-        block = parts[1] if len(parts) >= 3 else head
-        if not _is_decision(block):  # same normalisation as routing (quotes/comments/case)
-            continue
-        rows.append((mt, block))
+    memory_dir = os.path.join(project_dir, ".claude/memory")
+    rows = load_decisions(memory_dir)
     if not rows:
         return NONE_YET
     # Sort by mtime (newest first) before capping, not by file name -- names are descriptive, so
     # sorting by them reflects neither time nor relevance, and as decisions pile up the active
     # (recent) chains could be pushed past the cap and silently disappear. Recent ones win.
-    rows.sort(key=lambda r: r[0], reverse=True)
+    rows.sort(key=lambda record: record["mtime"], reverse=True)
     cap = 50
     truncated = len(rows) > cap
-    blocks = [b for _mt, b in rows[:cap]]
-    # One-way supersedes model: superseded_by is not stored, it is computed here at lookup time.
-    # An id that another decision claims via supersedes is marked "superseded" (so it is not
-    # mistaken for an active candidate).
-    superseded = set()
-    for b in blocks:
-        superseded |= set(_fm_list(b, "supersedes"))
+    visible = rows[:cap]
+    # Compute from all committed ADRs before applying the prompt-size cap. A checkout can change
+    # mtimes, so a replacing ADR may fall outside the visible 50 even when its predecessor remains.
+    replacements = superseded_by(rows)
     lines = []
-    for b in blocks:
-        _id = _fm(b, "id") or "?"
-        status = _fm(b, "status").split("#", 1)[0].strip().strip("\"'").lower()
-        if _id in superseded:
-            mark = " (superseded)"
-        elif status == "rejected":
+    for record in visible:
+        adr_id = record["id"] or "?"
+        status = record["status"]
+        replaced_by = replacements.get(record["id"], []) if record["id"] else []
+        if status == "rejected":
             mark = " (rejected)"  # a rejected decision -- not a continuation or supersedes candidate
+        elif replaced_by:
+            ids = [item["id"] for item in replaced_by[:5]]
+            extra = len(replaced_by) - len(ids)
+            mark = " (superseded by " + ", ".join(ids)
+            if extra:
+                mark += f", and {extra} more"
+            mark += ")"
         else:
             mark = ""
         lines.append(
-            f"- chain={_fm(b, 'chain') or '?'} | id={_id}{mark} | "
-            f"{_fm(b, 'description') or _fm(b, 'name')} | keywords={_fm(b, 'keywords')}"
+            f"- chain={record['chain'] or '?'} | id={adr_id}{mark} | "
+            f"{record['description'] or record['name']} | keywords={record['keywords']}"
         )
     if truncated:
         lines.append(f"- … (showing only the {cap} most recent of {len(rows)} decisions)")
     return "\n".join(lines)
 
 
-def _fm(block, key):
-    """A single-line frontmatter value ('' when absent)."""
-    m = re.search(rf"^{key}:\s*(.+)$", block, re.M)
-    return m.group(1).strip() if m else ""
-
-
-def _fm_list(block, key):
-    """An inline frontmatter list (`key: [a, b]`) -> [a, b]. [] when absent."""
-    m = re.search(rf"^{key}:\s*\[(.*?)\]", block, re.M)
-    if not m:
-        return []
-    return [x.strip().strip("\"'") for x in m.group(1).split(",") if x.strip()]
-
-
 def _is_decision(block):
-    """Is the frontmatter type `decision`? Lenient about quote/inline-comment/case variants --
-    otherwise a valid variant such as `type: "decision"` is misrouted to _pending/ and consumers
-    never see it."""
+    """Is a draft frontmatter block type `decision`? Lenient about YAML scalar variants."""
     m = re.search(r"^type:\s*(.+)$", block, re.M)
     if not m:
         return False
