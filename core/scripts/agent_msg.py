@@ -149,11 +149,12 @@ def _alive(session):
 
 
 def ancestors(pid=None, limit=12):
+    """[(pid, program name)] from the parent process upwards."""
     out = []
     pid = pid or os.getppid()
-    while pid and pid > 1 and len(out) < limit:
-        out.append(pid)
-        parent = _ps(pid, "ppid")
+    while pid > 1 and len(out) < limit:
+        parent, _, command = _ps(pid, "ppid=,comm").partition(" ")
+        out.append((pid, os.path.basename(command.strip())))
         pid = int(parent) if parent.isdigit() else 0
     return out
 
@@ -199,11 +200,11 @@ def register_claude(session_id, cwd, pid):
         for old in same:
             if old["id"] != session_id:
                 source, target = _dir("mail", _safe_id(old["id"])), _dir("mail", session_id)
+                # A failed move raises and keeps the old record, so the next registration
+                # (every Stop) moves what is left.
                 for name in os.listdir(source):
-                    with contextlib.suppress(OSError):
-                        os.replace(os.path.join(source, name), os.path.join(target, name))
-                with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(folder, old["id"] + ".json"))
+                    os.replace(os.path.join(source, name), os.path.join(target, name))
+                os.unlink(os.path.join(folder, old["id"] + ".json"))
     return record
 
 
@@ -284,23 +285,27 @@ def sessions():
 
 
 def whoami(rows, codex_thread=None, cwd=None):
-    """The session this process runs in. Falls back to a plain terminal (`cli`)."""
-    thread = codex_thread or os.environ.get("CODEX_THREAD_ID")
+    """The session this process runs in. Falls back to a plain terminal (`cli`).
+
+    One agent can start the other, and the child inherits the parent's environment. So the
+    nearest agent process decides which tool this is, not the variables that are set."""
+    thread, cwd = codex_thread, cwd or os.getcwd()
+    if not thread:
+        thread = os.environ.get("CODEX_THREAD_ID")
+        claude = {s["pid"]: s for s in rows if s.get("tool") == "claude"}
+        for pid, program in ancestors():
+            if pid in claude:
+                return claude[pid]
+            if program.startswith("claude"):
+                thread = None        # a one-shot or unregistered Claude
+                break
+            if program.startswith("codex"):
+                break
     if thread:
         for s in rows:
             if s["id"] == thread:
                 return s
-        cwd = cwd or os.getcwd()
         return {"id": _safe_id(thread), "tool": "codex", "cwd": cwd, "project": project_key(cwd)}
-    # A nested process can inherit another session's id from the environment, so the process
-    # tree is asked first.
-    claude = [s for s in rows if s.get("tool") == "claude"]
-    if claude:
-        by_pid = {s["pid"]: s for s in claude}
-        for pid in ancestors():
-            if pid in by_pid:
-                return by_pid[pid]
-    cwd = cwd or os.getcwd()
     return {"id": "terminal", "tool": "cli", "cwd": cwd, "project": project_key(cwd)}
 
 
@@ -467,9 +472,9 @@ def deliver(msg):
         except MsgError:
             _set_status(mid, "failed")
             raise
-        # A fast reader may already have taken it out of the mailbox.
-        if _read(_log_path(mid)).get("status") == "sending":
-            _set_status(mid, status)
+        with _lock("sessions"):      # readers hold it too: never undo a "read"
+            if _read(_log_path(mid)).get("status") == "sending":
+                _set_status(mid, status)
         return status
 
 

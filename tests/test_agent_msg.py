@@ -141,13 +141,25 @@ class RecipientTest(Base):
         am._write(path, dict(record, pid_start="another time"))
         self.assertEqual(am.sessions(), [])
 
-    def test_caller_is_found_through_the_process_tree(self):
-        self.claude("claude-parent", self.a, pid=os.getpid())
-        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "inherited-from-elsewhere"}):
-            code = ("import sys;sys.path.insert(0,%r);import agent_msg as a;"
-                    "print(a.whoami(a.sessions())['id'])" % str(ROOT / "core" / "scripts"))
-            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-        self.assertEqual(out.stdout.strip(), "claude-parent", out.stderr)
+    def test_nearest_agent_process_decides_who_is_calling(self):
+        claude = self.claude("claude-a", self.a)
+        self.codex("codex-a", self.a)
+        rows, mine = am.sessions(), (claude["pid"], "claude")
+        cases = [
+            # (processes from the parent upwards, expected session)
+            ([(9, "zsh"), mine, (8, "codex")], "claude-a"),       # Codex started this Claude
+            ([(9, "zsh"), (8, "codex"), mine], "codex-a"),        # Claude started this Codex
+            ([(9, "zsh"), (7, "claude"), (8, "codex")], "terminal"),   # one-shot Claude
+            ([(9, "zsh")], "codex-a"),
+        ]
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "codex-a"}):
+            for tree, expected in cases:
+                with self.subTest(tree=tree), mock.patch.object(am, "ancestors", lambda: tree):
+                    self.assertEqual(am.whoami(rows)["id"], expected)
+
+    def test_process_tree_is_read_from_the_system(self):
+        self.assertEqual(am.ancestors(os.getpid())[0][0], os.getpid())
+        self.assertIn("python", am.ancestors(os.getpid())[0][1].lower())
 
 
 class DeliveryTest(Base):
@@ -248,6 +260,33 @@ class DeliveryTest(Base):
         got += am.take(box, limit=50)
         self.assertEqual(sorted(m["text"] for m in got), sorted("n%d" % i for i in range(25)))
 
+    def test_failed_move_during_clear_is_finished_later(self):
+        first = self.claude("claude-a", self.a)
+        msg, _ = am.send("claude", "hi", me=self.me(self.a))
+        real = os.replace
+
+        def broken(src, dst):
+            if os.sep + "mail" + os.sep in dst:
+                raise OSError("disk full")
+            return real(src, dst)
+        with mock.patch.object(am.os, "replace", broken), self.assertRaises(OSError):
+            am.register_claude("claude-b", self.a, first["pid"])
+        am.register_claude("claude-b", self.a, first["pid"])
+        self.assertEqual([m["id"] for m in am.take({"id": "claude-b"})], [msg["id"]])
+        self.assertEqual([s["id"] for s in am.sessions()], ["claude-b"])
+
+    def test_sender_never_undoes_a_read(self):
+        box = am.join("openclaw")
+        real = am._to_mailbox
+
+        def read_at_once(msg):
+            status = real(msg)
+            am.take(box)
+            return status
+        with mock.patch.object(am, "_to_mailbox", read_at_once):
+            msg, _ = am.send("openclaw", "hi", me=self.me(self.a))
+        self.assertEqual(am._read(am._log_path(msg["id"]))["status"], "read")
+
     def test_ids_cannot_leave_the_store(self):
         for bad in ("../x", "a/b", "", ".hidden", None):
             with self.assertRaises(am.MsgError):
@@ -306,7 +345,10 @@ class ReplyTest(Base):
 
 class CommandTest(Base):
     def run_cli(self, *args, **env):
-        return subprocess.run([sys.executable, str(ROOT / "core/scripts/agent_msg.py"), *args],
+        # The process tree is emptied: these tests may themselves run inside an agent.
+        code = ("import sys;sys.path.insert(0,%r);import agent_msg as a;a.ancestors=lambda:[];"
+                "sys.exit(a.main(sys.argv[1:]))" % str(ROOT / "core" / "scripts"))
+        return subprocess.run([sys.executable, "-c", code, *args],
                               cwd=self.a, capture_output=True, text=True,
                               env=dict(os.environ, **env))
 
