@@ -1165,7 +1165,10 @@ def cmd_remote(args):
 
 
 def cmd_send(args):
-    print(_sent_text(*send(args.to, " ".join(args.text))))
+    me = _named(args.sender)
+    if me:                           # a named tool works in the folder it calls this from
+        me = dict(me, cwd=os.getcwd(), project=project_key(os.getcwd()))
+    print(_sent_text(*send(args.to, " ".join(args.text), me=me)))
 
 
 def cmd_reply(args):
@@ -1219,6 +1222,7 @@ def build_parser():
     s = sub.add_parser("send", help="send to codex, claude, a joined name or a session id")
     s.add_argument("to")
     s.add_argument("text", nargs="+")
+    s.add_argument("--as", dest="sender", help="send from a joined mailbox, so it can be answered")
     s.set_defaults(func=cmd_send)
     s = sub.add_parser("reply", help="answer a message by its id")
     s.add_argument("id")

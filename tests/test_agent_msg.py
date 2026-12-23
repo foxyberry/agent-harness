@@ -532,6 +532,16 @@ class CommandTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("pong", self.codex_calls()[0][-1])
 
+    def test_named_tool_asks_and_gets_the_answer(self):
+        self.codex("codex-a", self.a)
+        self.codex("codex-b", self.b)
+        self.run_cli("join", "openclaw")
+        r = self.run_cli("send", "codex", "question", "--as", "openclaw")
+        self.assertEqual(r.returncode, 0, r.stderr)          # the one in this folder's project
+        mid = self.codex_calls()[0][-1].split("--- message ")[1].split(" ")[0]
+        self.run_cli("reply", mid, "answer", CODEX_THREAD_ID="codex-a")
+        self.assertIn("answer", self.run_cli("inbox", "--as", "openclaw").stdout)
+
     def test_limits_on_text(self):
         self.assertIn("empty", self.run_cli("send", "codex", " ").stderr)
         self.assertIn("limit", self.run_cli("send", "codex", "x" * 8001).stderr)
