@@ -162,6 +162,15 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):    # still down
             am.retry(self.log()[0]["id"])
 
+    def test_retry_of_an_interrupted_send_stays_uncertain(self):
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        msg, _ = am.send("codex@mini", "hi", me=self.me, rows=[])
+        am._set_status(msg["id"], "sending")            # stopped before the result was written
+        self.mode("down")
+        with self.assertRaisesRegex(am.MsgError, "may have arrived"):
+            am.retry(msg["id"])
+
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)
         self.codex(self.there, "codex-two", self.repo(self.there / "clone",
@@ -244,6 +253,10 @@ class RemoteTest(unittest.TestCase):
     def test_repository_addresses(self):
         same = {am.project_origin(self.a), am.project_origin(self.b)}
         self.assertEqual(same, {"github.com/me/app"})
+        upper = self.repo(self.root / "one", "ssh://git@Git.example.com/team/App.git")
+        lower = self.repo(self.root / "two", "git@git.example.com:team/app.git")
+        self.assertEqual([am.project_origin(p) for p in (upper, lower)],
+                         ["git.example.com/team/App", "git.example.com/team/app"])
 
 
 if __name__ == "__main__":

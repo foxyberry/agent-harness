@@ -42,6 +42,8 @@ CODEX_ACTIVE_HOURS = 2     # a Codex session used this recently counts as in use
 CODEX_SEEN_DAYS = 7        # older Codex sessions are not offered
 CODEX_TIMEOUT = 30
 CODEX_ASK_TIMEOUT = 2      # asking Codex which sessions are open; normally a few ms
+CODEX_JUST_USED = 600      # seconds; see `resolve`
+CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
 HAND_TRIES = 3             # times a Claude session is woken for the same message
 
@@ -190,12 +192,15 @@ def project_origin(cwd):
     try:
         r = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=cwd or None,
                            capture_output=True, text=True, timeout=5)
-        url = r.stdout.strip().lower()
+        url = r.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
     # git@host:owner/repo.git, https://user@host/owner/repo and ssh://... are the same place.
-    url = re.sub(r"^[a-z+]+://", "", url).split("@")[-1].replace(":", "/", 1)
-    return re.sub(r"(\.git)?/*$", "", url)
+    url = re.sub(r"^[A-Za-z+]+://", "", url).split("@")[-1].replace(":", "/", 1)
+    host, slash, path = re.sub(r"(\.git)?/*$", "", url).partition("/")
+    host = host.lower()
+    # Other servers can have App and app as two repositories.
+    return host + slash + (path.lower() if host in CASELESS_HOSTS else path)
 
 
 def project_name(key):
@@ -377,7 +382,9 @@ def codex_open():
         for sid in service.call("thread/loaded/list", {}).get("data") or []:
             t = service.call("thread/read", {"threadId": sid}).get("thread") or {}
             if t.get("source") in ("cli", "vscode") and _ID.match(str(sid)):
+                blocked = "waitingOnApproval" in ((t.get("status") or {}).get("activeFlags") or [])
                 rows.append({"id": sid, "tool": "codex", "cwd": t.get("cwd") or "", "open": True,
+                             "blocked": blocked,
                              "title": t.get("name") or "",
                              "updated": float(t.get("updatedAt") or time.time())})
     except (OSError, ValueError, TypeError, AttributeError, struct.error):
@@ -484,7 +491,7 @@ def describe(s, now=None):
     ago = "%dm" % (age // 60) if age < 7200 else ("%dh" % (age // 3600) if age < 172800
                                                   else "%dd" % (age // 86400))
     line = "%-7s %s  %s" % (s["tool"], s["id"], project_name(s["project"]) if s["project"] else "-")
-    line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
+    line += "  (waits for an approval)" if s.get("blocked") else "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
     if s.get("title"):
         line += "  " + " ".join(s["title"].split())[:60]
     return line
@@ -510,8 +517,14 @@ def resolve(to, me, rows):
         projects = me.get("projects") or {me["project"]}
         here = [s for s in named if s["project"] and s["project"] in projects]
         if to == "codex":
-            # Sessions known to be open come first, then the ones used recently.
-            here = ([s for s in here if s.get("open")]
+            # Sessions known to be open come first, then the ones used recently. A session that
+            # waits for an approval may be a closed one working unseen, so one used a moment ago
+            # comes before it: Codex does not report sessions outside its service, such as those
+            # started with `-c`.
+            here = ([s for s in here if s.get("open") and not s.get("blocked")]
+                    or [s for s in here if not s.get("open")
+                        and time.time() - s["updated"] < CODEX_JUST_USED]
+                    or [s for s in here if s.get("open")]
                     or [s for s in here
                         if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600] or here)
         if len(here) == 1:
@@ -913,13 +926,13 @@ def _send_remote(to, text, me, hop, reply_to):
     return _push(msg)
 
 
-def _push(msg):
-    """Hand a message to its machine. Safe to repeat: that machine delivers an id only once."""
+def _push(msg, certain=True):
+    """Hand a message to its machine. Safe to repeat: that machine delivers an id only once.
+    `certain` is False when an earlier attempt may have arrived; then a later one that cannot
+    connect does not prove that nothing was sent."""
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
                "origin": msg["origin"]}
-    # Once an attempt may have arrived, a later one that cannot connect proves nothing.
-    certain = msg["status"] != "unknown"
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
@@ -947,7 +960,7 @@ def retry(mid):
         raise MsgError("no message to another machine with id %s" % mid)
     if msg["status"] not in ("failed", "unknown", "sending"):
         raise MsgError("message %s was already delivered [%s]" % (mid, msg["status"]))
-    return _push(msg)
+    return _push(msg, certain=msg["status"] == "failed")
 
 
 def _remote_operation(operation, request):
@@ -981,7 +994,8 @@ def _remote_operation(operation, request):
            "ts": time.time(), "hop": int(request.get("hop") or 0),
            "reply_to": str(request.get("reply_to") or "")}
     _check_limits(me, target, msg["hop"])
-    return {"to": dict(_brief(target), open=bool(target.get("open"))), "status": deliver(msg)}
+    return {"to": dict(_brief(target), open=bool(target.get("open")),
+                       blocked=bool(target.get("blocked"))), "status": deliver(msg)}
 
 
 def remote_peers(name):
@@ -1068,6 +1082,9 @@ def _sent_text(msg, target):
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
+    elif target.get("blocked"):
+        text += ("\nThat Codex session waits for an approval and reads the message after it. If no "
+                 "window shows the question, your user can open it: codex resume %s" % target["id"])
     elif target["tool"] == "codex" and not target.get("open"):
         text += ("\nThis Codex session does not seem to be open. It works on the message in the "
                  "background, and your user sees that only after resuming it. Tell them.")
