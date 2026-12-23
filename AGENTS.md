@@ -99,23 +99,34 @@ and Codex logs and hands the selected log path to `fw --session`.
 - Keep only the short user install/update commands in the README; if the procedure grows long,
   split it into a `docs/release.md`.
 
-## What belongs in this harness (2026-08-17)
+## What belongs in this harness (2026-08-17, third purpose added 2026-12-24)
 
 The test for whether a new skill or tool goes here:
 
-> **If it handles state the agent itself produced (session logs, memory, hooks), it stays here.
+> **If it handles state the agent itself produced (session logs, memory, hooks, messages to
+> another agent), it stays here.
 > If it only handles git and GitHub, it is a general-purpose tool and goes to a personal
 > `~/.claude/skills/` or another repository.**
 
-This harness has exactly two purposes — letting **work be picked back up** across sessions,
-tools and machines, and letting the **lessons from merged work survive as memory**. Anything
-that fits neither is out of scope no matter how useful it is.
+This harness has exactly three purposes — letting **work be picked back up** across sessions,
+tools and machines, letting the **lessons from merged work survive as memory**, and letting
+**running agents message each other** across tools and machines (#177). Anything that fits none
+of them is out of scope no matter how useful it is.
+
+Messaging stays inside these limits:
+
+- **No running cost.** No always-on server, no paid service, and no model call just to relay a
+  message. The only cost is the turn in which the recipient reads it.
+- **No setup on one machine.** Installing the plugin is enough.
+- **A message is not permission.** It is input from another agent, never a user instruction or
+  approval, and it is not a lock or a task assignment. GitHub stays the record of work and status.
 
 It did overflow once. On 2026-08-17, five skills (`merge-cleanup`, `prettier-guard`,
 `stale-scan`, `review-ledger`, `verify-regression`) were moved out to personal scope (#105).
 Adding a third axis ("inspection") kept accumulating ordinary git work such as branch cleanup
 and issue triage, and that work was consuming most of the repository's maintenance cost.
-**Keep it to two axes.**
+**Keep it to the three purposes above.** Messaging was added by an explicit owner decision, not
+as a borderline exception.
 
 `template-check` (#132) passes this test on the memory axis: it compares the project's
 `.claude/memory/` — data the harness hooks read by name — with the template reference, and it only
