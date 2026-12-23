@@ -6,7 +6,9 @@ arguments. No live session is contacted.
 import json
 import os
 import pathlib
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -78,6 +80,63 @@ class Base(unittest.TestCase):
         return {"id": sid, "tool": "codex", "cwd": cwd, "project": am.project_key(cwd)}
 
 
+class FakeService:
+    """The Codex control socket: WebSocket upgrade, then JSON-RPC. `threads=None` never answers."""
+
+    def __init__(self, test, codex_home, threads):
+        folder = codex_home / "app-server-control"
+        folder.mkdir(parents=True)
+        # Socket addresses are short (104 bytes on macOS), so the real one sits in /tmp, linked
+        # the way Codex does it.
+        short = tempfile.TemporaryDirectory(dir="/tmp")
+        test.addCleanup(short.cleanup)
+        path = os.path.join(short.name, "s")
+        os.symlink(path, str(folder / "app-server-control.sock"))
+        self.threads, self.server = threads, socket.socket(socket.AF_UNIX)
+        self.server.bind(path)
+        self.server.listen(4)
+        test.addCleanup(self.server.close)
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            if self.threads is None:
+                self.kept = conn
+                continue
+            with conn, conn.makefile("rwb") as f:
+                while f.readline().strip():
+                    pass
+                f.write(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                f.flush()
+                while True:
+                    head = f.read(2)
+                    if len(head) < 2:
+                        break
+                    size = head[1] & 127
+                    if size == 126:
+                        size = struct.unpack(">H", f.read(2))[0]
+                    mask, body = f.read(4), f.read(size)
+                    req = json.loads(bytes(c ^ mask[i % 4] for i, c in enumerate(body)))
+                    if "id" not in req:
+                        continue
+                    result = {}
+                    if req["method"] == "thread/loaded/list":
+                        result = {"data": list(self.threads)}
+                    elif req["method"] == "thread/read":
+                        result = {"thread": self.threads[req["params"]["threadId"]]}
+                    for obj in ({"method": "note", "params": {}}, {"id": req["id"],
+                                                                   "result": result}):
+                        out = json.dumps(obj).encode()
+                        size = (bytes([len(out)]) if len(out) < 126
+                                else b"\x7e" + struct.pack(">H", len(out)))
+                        f.write(b"\x81" + size + out)
+                    f.flush()
+
+
 class RecipientTest(Base):
     def test_tool_name_picks_the_session_of_the_same_project(self):
         self.codex("codex-alpha", self.a)
@@ -116,6 +175,26 @@ class RecipientTest(Base):
         self.codex("codex-two", self.a, age=9 * 3600)
         with self.assertRaisesRegex(am.MsgError, "(?s)codex-one.*codex-two"):
             am.send("codex", "hi", me=self.me(self.a))
+
+    def test_session_open_on_screen_wins_over_one_just_closed(self):
+        self.codex("codex-closed", self.a)
+        opened = {"id": "codex-open", "tool": "codex", "cwd": self.a, "open": True, "title": "",
+                  "updated": time.time() - 9000}
+        with mock.patch.object(am, "codex_open", lambda: [opened]):
+            self.assertEqual(am.send("codex", "hi", me=self.me(self.a))[1]["id"], "codex-open")
+
+    def test_open_sessions_are_read_from_the_codex_service(self):
+        threads = {"t-main": {"source": "cli", "cwd": self.a, "name": "x" * 300, "updatedAt": 5},
+                   "t-sub": {"source": {"subagent": {}}, "cwd": self.a}}
+        FakeService(self, self.root / "codex", threads)
+        self.assertEqual([(s["id"], s["cwd"], s["open"]) for s in am.codex_open()],
+                         [("t-main", self.a, True)])
+
+    def test_silent_codex_service_does_not_block_sending(self):
+        FakeService(self, self.root / "codex", None)
+        self.codex("codex-a", self.a)
+        with mock.patch.object(am, "CODEX_ASK_TIMEOUT", 0.3):
+            self.assertEqual(am.send("codex", "hi", me=self.me(self.a))[1]["id"], "codex-a")
 
     def test_sender_never_messages_itself(self):
         self.codex("codex-me", self.a)
@@ -214,6 +293,11 @@ class DeliveryTest(Base):
         self.fake_codex(0, "warning: failed to resume thread\n")
         self.assertIn("not started", am.send("codex", "hi", me=self.me(self.a))[0]["status"])
 
+    def test_session_open_in_its_own_codex_counts_as_delivered(self):
+        self.codex("codex-a", self.a)
+        self.fake_codex(0, "Warning: could not resume thread: already has an active writer\n")
+        self.assertEqual(am.send("codex", "hi", me=self.me(self.a))[0]["status"], "queued")
+
     def test_parallel_delivery_of_one_id_happens_once(self):
         self.codex("codex-a", self.a)
         msg = {"id": "same-id", "from": am._brief(self.me(self.a)), "text": "hi", "ts": time.time(),
@@ -246,6 +330,20 @@ class DeliveryTest(Base):
         msg, _ = am.send("claude", "hi", me=self.me(self.a), rows=rows)
         self.assertTrue(os.path.exists(
             os.path.join(am.home(), "mail", "claude-b", msg["id"] + ".json")))
+
+    def test_resumed_session_gets_its_own_mail_after_clear(self):
+        first = self.claude("claude-a", self.a)
+        self.claude("claude-b", self.a, pid=first["pid"])
+        self.claude("claude-a", self.a)                 # resumed in another terminal
+        msg, target = am.send("claude-a", "hi", me=self.me(self.a))
+        self.assertEqual(target["id"], "claude-a")
+        self.assertEqual([m["id"] for m in am.take({"id": "claude-a"})], [msg["id"]])
+
+    def test_taken_mail_is_returned_when_its_status_cannot_be_saved(self):
+        box = am.join("openclaw")
+        am.send("openclaw", "hi", me=self.me(self.a))
+        with mock.patch.object(am, "_set_status", side_effect=OSError("disk full")):
+            self.assertEqual([m["text"] for m in am.take(box)], ["hi"])
 
     def test_mailbox_gives_out_every_message_once(self):
         box = am.join("openclaw")

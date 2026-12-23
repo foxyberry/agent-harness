@@ -18,6 +18,7 @@ with the user role, so every message is wrapped in a header that says who sent i
 Python 3.9 standard library only: macOS ships 3.9 as /usr/bin/python3.
 """
 import argparse
+import base64
 import contextlib
 import fcntl
 import json
@@ -25,6 +26,8 @@ import os
 import re
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -36,6 +39,7 @@ LOG_DAYS = 14              # how long delivered messages stay readable
 CODEX_ACTIVE_HOURS = 2     # a Codex session used this recently counts as in use
 CODEX_SEEN_DAYS = 7        # older Codex sessions are not offered
 CODEX_TIMEOUT = 30
+CODEX_ASK_TIMEOUT = 2      # asking Codex which sessions are open; normally a few ms
 HAND_TRIES = 3             # times a Claude session is woken for the same message
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -234,6 +238,106 @@ def _codex_titles():
     return titles
 
 
+class _CodexService:
+    """Codex's own local service, over its documented control socket (WebSocket, JSON-RPC).
+
+    Closed sessions stay in the session logs, and a session without a first prompt is not in
+    them yet. Only this service knows which sessions are open on screen."""
+
+    def __init__(self):
+        self.data, self.calls = b"", 0
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(CODEX_ASK_TIMEOUT)
+        try:
+            self._connect()
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _connect(self):
+        path = os.path.join(codex_home(), "app-server-control", "app-server-control.sock")
+        # The real path: the link itself can be too long for a socket address.
+        self.sock.connect(os.path.realpath(path))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n" % key).encode())
+        while b"\r\n\r\n" not in self.data:
+            self._more()
+        head, self.data = self.data.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0] + b" ":
+            raise OSError("unexpected answer from the Codex service")
+        self.call("initialize", {"clientInfo": {"name": "agent_msg", "title": "agent-msg",
+                                                "version": "1"}})
+        self._send({"method": "initialized"})
+
+    def _more(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise OSError("the Codex service closed the connection")
+        self.data += chunk
+
+    def _take(self, n):
+        while len(self.data) < n:
+            self._more()
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+
+    def _send(self, obj):
+        body, mask = json.dumps(obj).encode(), os.urandom(4)
+        size = bytes([128 | len(body)]) if len(body) < 126 else b"\xfe" + struct.pack(
+            ">H", len(body))
+        self.sock.sendall(b"\x81" + size + mask
+                          + bytes(c ^ mask[i % 4] for i, c in enumerate(body)))
+
+    def _receive(self):
+        text = b""
+        while True:
+            first, size = self._take(2)
+            size &= 127
+            if size == 126:
+                size = struct.unpack(">H", self._take(2))[0]
+            elif size == 127:
+                size = struct.unpack(">Q", self._take(8))[0]
+            body = self._take(size)
+            if first & 15 == 8:
+                raise OSError("the Codex service closed the connection")
+            if first & 15 in (0, 1):         # text; pings are skipped
+                text += body
+                if first & 128:
+                    return json.loads(text)
+
+    def call(self, method, params):
+        self.calls += 1
+        self._send({"id": self.calls, "method": method, "params": params})
+        deadline = time.time() + CODEX_ASK_TIMEOUT
+        while time.time() < deadline:
+            answer = self._receive()
+            if answer.get("id") == self.calls and "method" not in answer:
+                return answer.get("result") or {}
+        raise OSError("the Codex service did not answer")
+
+
+def codex_open():
+    """Codex sessions open right now. Empty when the service is off or cannot be asked: an
+    older Codex, or one started with `--no-daemon`."""
+    service, rows = None, []
+    try:
+        service = _CodexService()
+        for sid in service.call("thread/loaded/list", {}).get("data") or []:
+            t = service.call("thread/read", {"threadId": sid}).get("thread") or {}
+            if t.get("source") in ("cli", "vscode") and _ID.match(str(sid)):
+                rows.append({"id": sid, "tool": "codex", "cwd": t.get("cwd") or "", "open": True,
+                             "title": t.get("name") or "",
+                             "updated": float(t.get("updatedAt") or time.time())})
+    except (OSError, ValueError, TypeError, AttributeError, struct.error):
+        return rows
+    finally:
+        if service:
+            service.sock.close()
+    return rows
+
+
 def codex_sessions(days=CODEX_SEEN_DAYS):
     """Codex sessions a person opened, newest first. Read from Codex's own session logs, so no
     hook or registration is needed. One-shot `codex exec` runs and subagents are left out."""
@@ -263,11 +367,14 @@ def codex_sessions(days=CODEX_SEEN_DAYS):
             if sid not in found or found[sid]["updated"] < mtime:
                 found[sid] = {"id": sid, "tool": "codex", "cwd": meta.get("cwd") or "",
                               "updated": mtime}
+    for s in codex_open():
+        s["updated"] = max(s["updated"], found.get(s["id"], s)["updated"])
+        found[s["id"]] = s
     titles, keys, rows = _codex_titles(), {}, []
-    for s in sorted(found.values(), key=lambda s: -s["updated"]):
+    for s in sorted(found.values(), key=lambda s: (not s.get("open"), -s["updated"])):
         if s["cwd"] not in keys:
             keys[s["cwd"]] = project_key(s["cwd"])
-        s["project"], s["title"] = keys[s["cwd"]], titles.get(s["id"], "")
+        s["project"], s["title"] = keys[s["cwd"]], titles.get(s["id"]) or s.get("title", "")
         rows.append(s)
     return rows
 
@@ -314,7 +421,7 @@ def describe(s, now=None):
     ago = "%dm" % (age // 60) if age < 7200 else ("%dh" % (age // 3600) if age < 172800
                                                   else "%dd" % (age // 86400))
     line = "%-7s %s  %s" % (s["tool"], s["id"], project_name(s["project"]) if s["project"] else "-")
-    line += "  (seen %s ago)" % ago
+    line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
     if s.get("title"):
         line += "  " + s["title"][:60]
     return line
@@ -330,16 +437,18 @@ def resolve(to, me, rows):
     A tool name only ever picks a session of the **same project**. Another project's session
     has to be named by id, so a message cannot land there by accident."""
     others = [s for s in rows if s["id"] != me["id"]]
-    exact = [s for s in others if to in _ids(s)]
+    # A current id comes before a former one: a cleared session can be resumed elsewhere.
+    exact = [s for s in others if s["id"] == to] or [s for s in others if to in _ids(s)]
     if exact:
         return exact[0]
     named = [s for s in others if s["tool"] == to]
     if to in ("claude", "codex"):
         here = [s for s in named if s["project"] == me["project"]]
         if to == "codex":
-            # Closed Codex sessions stay in the logs, so the ones in use come first.
-            here = [s for s in here
-                    if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600] or here
+            # Sessions known to be open come first, then the ones used recently.
+            here = ([s for s in here if s.get("open")]
+                    or [s for s in here
+                        if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600] or here)
         if len(here) == 1:
             return here[0]
         if here:
@@ -439,7 +548,9 @@ def _to_codex(msg):
     if r.returncode:
         raise MsgError("codex queue failed: %s" % (r.stderr or r.stdout).strip()[:400])
     # Exit code 0 also covers "queued, but the session could not be resumed".
-    warning = [l for l in r.stderr.splitlines() if "resume" in l.lower()]
+    # "Active writer" means it is open in a Codex of its own, which picks the message up itself.
+    warning = [l for l in r.stderr.splitlines()
+               if "resume" in l.lower() and "active writer" not in l]
     return "queued" + (" (not started: %s)" % warning[0].strip()[:200] if warning else "")
 
 
@@ -447,10 +558,11 @@ def _to_mailbox(msg):
     """Put a message where its recipient looks now, even if `/clear` changed the id meanwhile."""
     sid = msg["to"]["id"]
     with _lock("sessions"):
-        for s in _read_all(_dir("sessions")):
-            if sid in _ids(s):
-                _write(os.path.join(_dir("mail", _safe_id(s["id"])), msg["id"] + ".json"), msg)
-                return "waiting"
+        rows = _read_all(_dir("sessions"))
+        rows = [s for s in rows if s["id"] == sid] or [s for s in rows if sid in _ids(s)]
+        if rows:
+            _write(os.path.join(_dir("mail", _safe_id(rows[0]["id"])), msg["id"] + ".json"), msg)
+            return "waiting"
     raise MsgError("that session has ended")
 
 
@@ -541,7 +653,8 @@ def take(session, limit=20):
         taken = sorted(_read_all(folder), key=lambda m: m.get("ts", 0))[:limit]
         for m in taken:
             os.unlink(os.path.join(folder, _safe_id(m["id"]) + ".json"))
-            _set_status(m["id"], "read")
+            with contextlib.suppress(OSError):     # the reader still gets what was taken
+                _set_status(m["id"], "read")
     return taken
 
 
