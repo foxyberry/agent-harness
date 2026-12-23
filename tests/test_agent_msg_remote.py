@@ -264,6 +264,7 @@ class RemoteTest(unittest.TestCase):
         self.assertIn("BatchMode=yes", args)
         # Said explicitly: the user's own ssh settings may accept new keys.
         self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertIn("VerifyHostKeyDNS=no", args)
         for bad in ("-oProxyCommand=x", "a b", "$(x)", ""):
             with self.subTest(bad=bad), self.assertRaises(am.MsgError):
                 am.link(bad, name="x")

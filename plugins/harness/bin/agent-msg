@@ -863,7 +863,7 @@ def _ssh(target, operation, request):
     try:
         r = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-             "-o", "ConnectTimeout=8", "--", target,
+             "-o", "VerifyHostKeyDNS=no", "-o", "ConnectTimeout=8", "--", target,
              '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation],
             input=json.dumps(request), capture_output=True, text=True, timeout=SSH_TIMEOUT)
     except subprocess.TimeoutExpired:
