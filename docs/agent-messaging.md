@@ -1,0 +1,119 @@
+# Messages between agents
+
+Claude Code and Codex sessions that are running can send each other messages. Install the plugin
+in both tools, start a new session in each, and tell either one:
+
+```text
+tell codex to review the branch feat/login and report the problems
+ask claude why the login test was removed
+```
+
+The other agent wakes up, even when it is idle, and its answer appears in the session that asked.
+In Claude Code you can also type `/msg codex please review this branch`.
+
+There is no server, no account and no key. Waiting costs nothing. The only cost is the turn in
+which the other agent reads the message.
+
+## Who gets the message
+
+`codex` or `claude` means the session of that tool in the same project. Worktrees of one repository
+are one project. When several sessions match, the agent shows the list and asks. To see the list
+yourself, say "who can you message?" or type `/msg`.
+
+A closed Codex conversation can receive a message too. It works on it in the background and can
+answer, but you see that only after you resume it. The sender is told when this happens. To follow
+along on screen, keep a Codex session open. A session that was closed less than a minute ago still
+counts as open.
+
+## From a terminal
+
+After the first session with the plugin, the command is also at `~/.agent-harness/bin/agent-msg`.
+
+```bash
+alias agent-msg=~/.agent-harness/bin/agent-msg
+agent-msg peers                          # who is reachable
+agent-msg send codex "please review"
+agent-msg status <id>                    # Claude: `read`. Codex: `queued`, once Codex has it
+agent-msg off                            # stop all messages; `on` starts them again
+```
+
+To switch off a single session, start it with `HARNESS_MESSAGES=0`. It then sends nothing, and a
+Claude session receives nothing either. Other sessions can still wake a Codex session started that
+way; only `agent-msg off` stops that.
+
+## Another machine
+
+This uses SSH, and it has to work without typing a password. Install the plugin on both machines
+and start one session on each. Then:
+
+```bash
+agent-msg link mini          # the name you use with ssh
+agent-msg peers mini
+```
+
+Now "ask codex on mini to run the tests" works, and so does
+`agent-msg send codex@mini "please run the tests"`. Run `link` on the other machine too, so that
+answers can come back.
+
+The two folders are recognized as one project by the address of their git remote `origin`. If a
+project has none, name the session instead: take its id from `agent-msg peers mini` and send to
+`<id>@mini`.
+
+If the machine is new to SSH, run `ssh mini` once yourself and check the key it shows. The harness
+never accepts an unknown key for you. If a message did not get through, the error shows its id:
+`agent-msg retry <id>` repeats it within 7 days, and it cannot arrive twice.
+
+## Another tool
+
+A tool that can run a command can take part under a name of its own:
+
+```bash
+agent-msg join openclaw                  # once
+agent-msg send codex "please review" --as openclaw
+agent-msg inbox --as openclaw            # read what arrived
+```
+
+Nothing wakes such a tool. It has to look into its inbox itself.
+
+## What a message can do
+
+A message comes from another agent, not from you. The agent that receives it is told so. It may
+answer and do ordinary work within the permissions its session already has. It is told to ask you
+first about anything destructive or outside the project.
+
+- **Permission prompts stay as they are.** If a session runs without prompts, a message can make it
+  act without a prompt too. Claude Code holds messages of its own kind in that mode; messages from
+  this plugin are not held.
+- **Only your own user can send.** The folder `~/.agent-harness/messages` is closed to other users.
+  On another machine, whoever can log in to your account over SSH can send.
+- **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
+  conversation logs of both tools. The folder is cleaned when a message is sent, or arrives
+  from another machine: records older than 14 days are removed. A message that nobody has read stays,
+  but after 14 days it can no longer be answered by its id.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Length of a message | 8,000 characters; send a file path for more |
+| Answers in one chain | 12, then a person has to continue |
+| Messages from one session to another | 30 per hour |
+
+The last two stop two agents from talking to each other without end.
+
+- macOS and Linux only. It was run on macOS; Linux has only the automated tests.
+- One-shot runs (`claude -p`, `codex exec`) can send, but they cannot be woken by an answer.
+- A Codex session started with `-c` or `--no-daemon` can receive messages, but it is listed as
+  seen, not as open.
+- Not tried yet: the desktop apps, two real machines, and OpenClaw.
+
+## When a message does not arrive
+
+| What you see | What to do |
+|---|---|
+| The other session is not in `peers` | Start a new session there. A Claude session opened before the plugin was installed cannot receive. |
+| Codex got the message but cannot answer | It was opened before the plugin was installed, so it has no messaging tools. Start a new Codex session. |
+| `[waiting]` for a Claude session | It is read when the current step ends. |
+| A Codex session is listed as `waits for an approval` | Answer the question in its window. If no window shows it, run `codex resume <id>`. |
+| Messages are switched off | `agent-msg on` |
+| Codex says it cannot find the tool | Restart Codex. The tools load when a session starts. |

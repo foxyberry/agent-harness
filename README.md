@@ -45,6 +45,19 @@ The public marketplace installs over anonymous HTTPS — no repository access or
 > hook. If you only want the skills, you can leave hooks untrusted.
 > Details: [docs/codex-hooks.md](docs/codex-hooks.md).
 
+## Let the two agents talk
+
+With the plugin in both tools, start a new session in each and tell either one:
+
+```text
+tell codex to review this branch and report the problems
+ask claude why the login test was removed
+```
+
+The other agent wakes up, and its answer appears in the session that asked. There is no server
+and no account, and waiting costs nothing. It also works between two of your machines over SSH.
+→ [Messages between agents](docs/agent-messaging.md)
+
 ## Claude Code and Codex
 
 Both adapters are built from the same `core/`, but they install and trigger differently.
@@ -71,8 +84,9 @@ say **when to use the skill**, not just what it does.
 
 | | Claude Code | Codex |
 |---|---|---|
-| Skills | 8 | 8 |
-| Hooks | 4 | **4** (merge detection, queue and reminders) |
+| Skills | 9 | 9 |
+| Hooks | 5 | **4** (merge detection, queue and reminders) |
+| Messaging tools | ✅ | ✅ |
 
 The edit hooks now run on Codex too. Codex delivers an edit as a raw `apply_patch` payload
 rather than a file path plus new text, so a normalization step turns both shapes into the same
@@ -100,6 +114,7 @@ isolated installation. Background jobs (enabled by default since 0.16.1) process
 | `history` | Browse and search local sessions by time |
 | `feedback-review` | Decide whether review feedback should become a project rule or a skill |
 | `memory-update` | Promote `_pending` drafts to shared memory after human review |
+| `msg` | Send a message to another running Claude Code or Codex session, or list who is reachable |
 | `template-check` | Compare your `.claude/memory/` with the template reference bundled in the plugin, read-only |
 
 ## The self-improvement loop
@@ -112,6 +127,9 @@ Beyond the skills you invoke explicitly, hooks fire on their own and use project
 | Before an edit | `memory-search` | Injects memory relevant to the file being touched | ✅ | ✅ nested context verified |
 | After an edit | `reflection` | Quality warnings from project regex rules and TODO/FIXME | ✅ | ✅ nested context verified |
 | After a merge | `pr-merge-reflect` | Flags un-reflected PRs, drafts a retrospective by default | ✅ | ✅ reminders; deferred drafts on by default |
+
+Claude Code has one more hook, `message-wait`. It is not part of this loop: it wakes the session
+when another agent sends a message.
 
 Since 0.15.1, both edit hooks emit only `hookSpecificOutput.additionalContext`. On Codex
 0.160.0, the previous dual-key output failed; the nested-only output completed and its memory
@@ -203,10 +221,10 @@ generated adapters are in sync.
 
 ## Status
 
-- Plugin version: `0.17.1`
+- Plugin version: `0.18.0`
 - Public marketplace installation verified for both Claude Code and Codex (measured on earlier
   releases, not re-run for every version)
-- 8 skills on both adapters; cross-tool handoff verified (saved by one, loaded by the other)
+- 9 skills on both adapters; cross-tool handoff verified (saved by one, loaded by the other)
 - Hook firing and context injection verified — the same question was asked with hooks off and
   on, so an answer read straight from the file could be ruled out
 - Codex ships four hooks; merge detection, queueing and prompt reminders passed an isolated
@@ -222,6 +240,7 @@ without a link, so nothing goes missing.
 | Document | For |
 |---|---|
 | [docs/guide.md](docs/guide.md) | **Start here** — what to use, and when |
+| [docs/agent-messaging.md](docs/agent-messaging.md) | Messages between Claude Code and Codex, also across machines |
 | [docs/overview.html](docs/overview.html) | Illustrated design overview |
 | [docs/self-improvement-hooks.md](docs/self-improvement-hooks.md) | How the hooks work |
 | [docs/codex-hooks.md](docs/codex-hooks.md) | Codex hook contract and constraints |

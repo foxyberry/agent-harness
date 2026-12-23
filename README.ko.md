@@ -43,6 +43,19 @@ codex plugin add agent-harness@foxyberry
 > 플러그인 업데이트로 훅 내용이 바뀌면 Codex 가 다시 물어봅니다. 스킬만 쓸 거면 신뢰하지 않아도
 > 됩니다. 자세한 내용은 [docs/codex-hooks.md](docs/codex-hooks.md).
 
+## 두 에이전트가 서로 대화하게 하기
+
+양쪽에 플러그인을 설치하고 각각 새 세션을 연 다음, 아무 쪽에나 이렇게 말하면 됩니다.
+
+```text
+codex 한테 이 브랜치 리뷰하고 문제점 알려달라고 해줘
+claude 한테 로그인 테스트를 왜 지웠는지 물어봐
+```
+
+상대 에이전트가 깨어나고, 답은 물어본 세션에 바로 뜹니다. 서버도 계정도 없고, 기다리는 동안
+드는 비용도 없습니다. SSH 가 되는 다른 내 머신과도 주고받을 수 있습니다.
+→ [에이전트 간 메시지 (영어)](docs/agent-messaging.md)
+
 ## Claude Code 와 Codex
 
 두 어댑터는 같은 `core/` 에서 만들어지지만 설치 방식과 호출 방식이 다릅니다.
@@ -68,8 +81,9 @@ Codex 는 `description` 을 읽고 스킬을 고르므로, Codex 를 향한 설�
 
 | | Claude Code | Codex |
 |---|---|---|
-| 스킬 | 8 | 8 |
-| 훅 | 4 | **4** (`pr-merge-reflect` 는 알림 전달까지 지원) |
+| 스킬 | 9 | 9 |
+| 훅 | 5 | **4** (`pr-merge-reflect` 는 알림 전달까지 지원) |
+| 메시지 도구 | ✅ | ✅ |
 
 편집 훅은 이제 Codex 에서도 돕니다. Codex 는 편집을 파일 경로와 새 내용이 아니라 `apply_patch`
 원문으로 넘겨서, 두 모양을 같은 모델로 바꾸는 정규화 단계를 뒀습니다. 머지 훅은 탐지와 공유
@@ -96,6 +110,7 @@ Codex 는 `description` 을 읽고 스킬을 고르므로, Codex 를 향한 설�
 | `history` | 로컬 세션을 시간순으로 조회·검색 |
 | `feedback-review` | 리뷰 피드백을 프로젝트 규칙이나 스킬로 승격할지 검토 |
 | `memory-update` | `_pending` 초안을 사람이 검토한 뒤 공유 메모리로 승격 |
+| `msg` | 실행 중인 다른 Claude Code·Codex 세션에 메시지를 보내거나 보낼 수 있는 상대를 조회 |
 | `template-check` | 프로젝트의 `.claude/memory/` 를 플러그인에 실린 템플릿 참조본과 읽기 전용으로 비교 |
 
 ## 자기개선 루프
@@ -108,6 +123,9 @@ Codex 는 `description` 을 읽고 스킬을 고르므로, Codex 를 향한 설�
 | 편집 전 | `memory-search` | 지금 건드리는 파일과 관련된 메모리 주입 | ✅ | ✅ 중첩 컨텍스트 주입 확인 |
 | 편집 후 | `reflection` | 프로젝트 정규식 규칙과 TODO/FIXME 품질 경고 | ✅ | ✅ 중첩 컨텍스트 주입 확인 |
 | 머지 후 | `pr-merge-reflect` | 미회고 PR 알림, 기본적으로 회고 초안 생성 | ✅ | ✅ 알림 전달; 자동 초안은 기본 켜짐 |
+
+Claude Code 에는 훅이 하나 더 있습니다. `message-wait` 는 이 루프와 별개로, 다른 에이전트가
+메시지를 보내면 세션을 깨웁니다.
 
 0.15.1 부터 편집 훅 둘은 `hookSpecificOutput.additionalContext` 만 출력합니다. Codex
 0.160.0 에서 기존의 이중 키 출력은 실패했고, 중첩 키만 남긴 출력은 완료 처리되며 메모리와
@@ -198,10 +216,10 @@ CI 는 JSON 매니페스트 문법, Python 문법, 테스트, 그리고 `core/` 
 
 ## 상태
 
-- 플러그인 버전: `0.17.1`
+- 플러그인 버전: `0.18.0`
 - Claude Code·Codex 양쪽 공개 marketplace 설치 검증 완료 (이전 릴리스에서 측정한 결과이며
   매 버전마다 다시 돌리지는 않습니다)
-- 양쪽 어댑터에 스킬 8개, 크로스툴 핸드오프 검증 완료 (한쪽이 저장한 것을 다른 쪽이 로드)
+- 양쪽 어댑터에 스킬 9개, 크로스툴 핸드오프 검증 완료 (한쪽이 저장한 것을 다른 쪽이 로드)
 - 훅 발화와 컨텍스트 주입 검증 완료 — 훅을 끈 세션과 켠 세션에 같은 질문을 던져, 모델이 파일을
   직접 읽어 답한 경우를 배제했습니다
 - Codex 에는 훅 4개가 올라가 있고, `pr-merge-reflect` 는 탐지·큐 갱신·알림 전달을 지원합니다.
@@ -218,6 +236,7 @@ CI 는 JSON 매니페스트 문법, Python 문법, 테스트, 그리고 `core/` 
 | 문서 | 용도 |
 |---|---|
 | [docs/guide.md](docs/guide.md) | **여기서 시작** — 무엇을 언제 쓰나 |
+| [docs/agent-messaging.md](docs/agent-messaging.md) | Claude Code 와 Codex 사이의 메시지, 다른 머신 포함 |
 | [docs/overview.html](docs/overview.html) | 그림이 있는 설계 개요 |
 | [docs/self-improvement-hooks.md](docs/self-improvement-hooks.md) | 훅이 어떻게 도는지 |
 | [docs/codex-hooks.md](docs/codex-hooks.md) | Codex 훅 계약과 제약 |
