@@ -134,6 +134,19 @@ class WakeTest(Base):
         self.assertEqual([s["id"] for s in am.sessions()], ["claude-new"])
         self.assertIsNone(new.poll())
 
+    def test_message_read_before_clear_is_not_delivered_again(self):
+        owner = self.owner()
+        am.register_claude("claude-old", str(self.project), owner.pid)
+        msg, _ = am.send("claude", "once", me=self.sender)
+        am.hand_over("claude-old", str(self.transcript))
+        self.transcript.write_text('{"type":"user","text":"%s"}\n' % msg["id"])
+        am.register_claude("claude-new", str(self.project), owner.pid)
+        after_clear = self.root / "new.jsonl"
+        after_clear.write_text("")
+        am.settle("claude-new", str(after_clear), 0)
+        self.assertEqual(self.status(msg["id"]), "read")
+        self.assertEqual(am.hand_over("claude-new", str(after_clear)), [])
+
     def test_going_back_to_the_old_session_works(self):
         owner = self.owner()
         am.register_claude("claude-old", str(self.project), owner.pid)

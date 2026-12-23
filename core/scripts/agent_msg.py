@@ -655,7 +655,8 @@ def hand_over(session_id, transcript="", limit=5):
     with _lock("sessions"):
         taken = sorted(_read_all(folder), key=lambda m: m.get("ts", 0))[:limit]
         for m in taken:
-            m.update(handed=time.time(), tries=m.get("tries", 0) + 1, offset=_size(transcript))
+            m.update(handed=time.time(), tries=m.get("tries", 0) + 1, offset=_size(transcript),
+                     transcript=transcript)
             name = _safe_id(m["id"]) + ".json"
             # Written before the original is removed: a crash in between repeats a message
             # but cannot lose one.
@@ -687,7 +688,8 @@ def settle(session_id, transcript, after):
     with _lock("sessions"):
         for m in _read_all(folder):
             name = _safe_id(m["id"]) + ".json"
-            if _in_transcript(transcript, m.get("offset", 0), m["id"]):
+            # `/clear` starts a new transcript; the message is in the one it was handed to.
+            if _in_transcript(m.get("transcript") or transcript, m.get("offset", 0), m["id"]):
                 _set_status(m["id"], "read")
             elif time.time() - m.get("handed", 0) < after:
                 continue
