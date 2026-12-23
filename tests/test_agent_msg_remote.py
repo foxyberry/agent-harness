@@ -184,6 +184,14 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):
             am.retry(mid)
 
+    def test_ssh_name_that_moved_to_another_machine_delivers_nothing(self):
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        os.unlink(self.there / ".agent-harness/messages/node.json")      # another machine now
+        with self.assertRaisesRegex(am.MsgError, "(?s)different machine.*Nothing was sent"):
+            am.send("codex@mini", "hi", me=self.me, rows=[])
+        self.assertEqual(self.delivered(), "")
+
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)
         self.codex(self.there, "codex-two", self.repo(self.there / "clone",

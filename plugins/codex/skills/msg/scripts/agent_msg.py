@@ -491,7 +491,10 @@ def describe(s, now=None):
     ago = "%dm" % (age // 60) if age < 7200 else ("%dh" % (age // 3600) if age < 172800
                                                   else "%dd" % (age // 86400))
     line = "%-7s %s  %s" % (s["tool"], s["id"], project_name(s["project"]) if s["project"] else "-")
-    line += "  (waits for an approval)" if s.get("blocked") else "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
+    if s.get("blocked"):
+        line += "  (waits for an approval)"
+    else:
+        line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
     if s.get("title"):
         line += "  " + " ".join(s["title"].split())[:60]
     return line
@@ -919,7 +922,8 @@ def _send_remote(to, text, me, hop, reply_to):
               "host": name.lower()}
     msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": target, "text": text,
            "ts": time.time(), "hop": hop, "reply_to": reply_to or "", "status": "sending",
-           "origin": project_origin(me.get("cwd")), "remote": host["ssh"], "spec": spec}
+           "origin": project_origin(me.get("cwd")), "remote": host["ssh"],
+           "remote_node": host["node"], "spec": spec}
     with _lock("send-" + _safe_id(me["id"])):
         _check_limits(me, target, hop)
         _write(_log_path(msg["id"]), msg)
@@ -932,7 +936,7 @@ def _push(msg, certain=True):
     connect does not prove that nothing was sent."""
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
-               "origin": msg["origin"]}
+               "origin": msg["origin"], "node": msg["remote_node"]}
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
@@ -977,6 +981,9 @@ def _remote_operation(operation, request):
                                title=s.get("title", "")) for s in rows[:25]]}
     if operation != "deliver":
         raise MsgError("unknown operation; update the plugin on this machine")
+    if request.get("node") != _node():      # the SSH name was given to another machine
+        raise MsgError("this is a different machine than the one that was linked. Your user can "
+                       "link it again: agent-msg link <SSH name>")
     known = _read(_log_path(request["id"]))
     if known:                                # a repeat: report it, choose nobody again
         return {"to": _brief(known["to"]), "status": deliver(known)}
