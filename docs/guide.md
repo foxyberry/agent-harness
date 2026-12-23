@@ -17,14 +17,15 @@ This harness reduces **what you lose when work is interrupted**. When a session 
 you switch tools, when you move to another machine, or when you come back after a few days,
 you should not have to rediscover "what was I doing" and "I've hit this before" every time.
 
-It does two things.
+It does three things.
 
 | | What |
 |---|---|
 | **Resuming** | Carries the state of in-progress work forward (`handoff-*`, `fw`, `history`) |
 | **Memory** | Makes what you learned show up on its own in the next session (memory + hooks) |
+| **Messages** | Lets Claude Code and Codex sessions that are running talk to each other (`msg`) |
 
-Anything outside those two — branch cleanup, issue triage, ordinary git and GitHub chores —
+Anything outside those three — branch cleanup, issue triage, ordinary git and GitHub chores —
 is **deliberately left out.** A tool that works in any repository belongs in your personal
 skills, not here.
 
@@ -57,6 +58,16 @@ So `fw` is for the "ah, I never saved" moment. Day to day, `handoff-save` is the
 `/history` restores nothing. It is **search only** — it lists and searches sessions, then
 prints the command that hands your chosen session to `fw`.
 
+### Asking the other agent
+
+| Situation | Reach for |
+|---|---|
+| Codex should review what Claude just wrote, or the reverse | "tell codex to review this branch", or `/msg` |
+| Who is running right now? | `/msg` with nothing after it |
+
+Both agents have to be running. For work that continues later, save a handoff instead.
+Details, limits and other machines: [agent-messaging.md](agent-messaging.md).
+
 ### After the work is done
 
 | Situation | Reach for |
@@ -72,7 +83,7 @@ prints the command that hands your chosen session to `fw`.
 
 ---
 
-## 2. The eight skills
+## 2. The nine skills
 
 ### The ones you reach for often
 
@@ -103,6 +114,9 @@ the current session from picking *itself* as "the previous work".
 personal and shared tiers; the shared tier needs a commit. Any waiting `_pending` drafts
 are reviewed at the same time.
 
+**`/msg`** *(since 0.18.0)* — sends a message to another running session and wakes it. The answer
+arrives by itself. Plain words work too: "ask claude why this test was removed".
+
 **`/template-check`** *(since 0.13.0)* — compares the project's `.claude/memory/` with the
 template reference the plugin ships, and lists files that are missing or differ. It is read-only. A differing file can be
 your own customization — the check cannot tell that apart from an older copy — and a missing
@@ -129,7 +143,7 @@ on merges. Injecting the memory index, surfacing relevant memory before an edit,
 for a retrospective after a PR merges — all of that is hooks. It is not that you never used
 them; **you were using them the whole time.**
 
-**That said, this is the Claude story.** On Claude all four run. Codex bundles all four, but
+**That said, this is the Claude story.** On Claude they all run. Codex bundles all four, but
 `pr-merge-reflect` registers only detection and queueing, and every one of them runs only
 once **you trust the hook** — before you do, they are skipped with no error and no warning.
 The post-merge retrospective prompt and the automatic drafting are still being verified
@@ -220,12 +234,12 @@ description — adding a hook to Codex means editing **`build.sh`**.
 
 ---
 
-## 6. Current state (2026-10-05)
+## 6. Current state (2026-12-24)
 
 | | Claude | Codex |
 |---|---|---|
-| Skills | 8 | 8 |
-| Hooks | all 4 | **4** (merge detection, queue and reminders) |
+| Skills | 9 | 9 |
+| Hooks | all 5 | **4** (merge detection, queue and reminders) |
 | How they trigger | slash commands | `description` matching |
 | Hook trust | not needed | **required** — without it they silently do nothing |
 

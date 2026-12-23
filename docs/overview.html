@@ -441,7 +441,7 @@ Core lesson + Why + How to apply</code></pre></div>
   <p><b>Claude Code:</b></p>
   <pre><code>/plugin marketplace add foxyberry/agent-harness
 /plugin install agent-harness@foxyberry</code></pre>
-  <p><b>Codex</b> <span class="muted">(eight skills, four hooks; merge detection and queueing only)</span>:</p>
+  <p><b>Codex</b> <span class="muted">(nine skills, four hooks; merge detection and queueing only)</span>:</p>
   <pre><code>codex plugin marketplace add foxyberry/agent-harness
 codex plugin add agent-harness@foxyberry
 # Or register a local checkout: codex plugin marketplace add ./</code></pre>
@@ -471,8 +471,8 @@ codex plugin add agent-harness@foxyberry
     <div class="node core"><b>core/</b><span>Canonical hooks, skills, scripts, and memory contracts</span></div>
     <div class="flow">▼ &nbsp;<code>./build.sh</code> copies and renders portable files; no symlinks</div>
     <div class="split">
-      <div class="node"><b>plugins/harness/</b><span>Claude: eight skills and four hooks; <code>hooks.json</code> discovered automatically</span></div>
-      <div class="node"><b>plugins/codex/</b><span>Codex: eight skills and four hooks; merge detection and queueing only</span></div>
+      <div class="node"><b>plugins/harness/</b><span>Claude: nine skills and five hooks; <code>hooks.json</code> discovered automatically</span></div>
+      <div class="node"><b>plugins/codex/</b><span>Codex: nine skills and four hooks; merge detection and queueing only</span></div>
     </div>
     <div class="flow">▼ &nbsp;Each tool's marketplace installation</div>
     <div class="node use"><b>User project</b><span>Adapt <code>project-template/</code> → project data in <code>.claude/memory/</code></span></div>
@@ -489,9 +489,9 @@ codex plugin add agent-harness@foxyberry
 │  │  ├─ reflect.py              <span class="c">lesson and ADR drafting job</span>
 │  │  ├─ mine.py                 <span class="c">commit-message decision mining</span>
 │  │  └─ compact_transcript.py   <span class="c">transcript compaction</span>
-│  ├─ <span class="d">skills/</span>                   <span class="c">eight SKILL.md sources</span>
+│  ├─ <span class="d">skills/</span>                   <span class="c">nine SKILL.md sources</span>
 │  │  ├─ handoff-save · handoff-load · fw · fw-both
-│  │  └─ history · feedback-review · memory-update · template-check
+│  │  └─ history · feedback-review · memory-update · template-check · msg
 │  └─ <span class="d">scripts/</span>                  <span class="c">shared executables/helpers</span>
 │     ├─ handoff.py              <span class="c">handoff and log recovery</span>
 │     ├─ hook_io.py              <span class="c">normalized hook input/output</span>
@@ -517,9 +517,9 @@ codex plugin add agent-harness@foxyberry
 ├─ .agents/plugins/marketplace.json   <span class="c">Codex distribution</span>
 └─ AGENTS.md · README.md
 </pre>
-  <h2>Implementation status <span class="muted">(0.13.0 baseline)</span></h2>
+  <h2>Implementation status <span class="muted">(0.18.0)</span></h2>
   <ul class="status">
-    <li><span class="badge done">DONE</span> Eight skills in both adapters and four hooks, with partial Codex merge support.</li>
+    <li><span class="badge done">DONE</span> Nine skills in both adapters, five hooks in Claude and four in Codex, with partial Codex merge support.</li>
     <li><span class="badge done">DONE</span> <code>/template-check</code>, the eighth skill (0.13.0): a read-only comparison of the project's <code>.claude/memory/</code> with a bundled template reference.</li>
     <li><span class="badge done">DONE</span> Marketplace installation and installed-skill checks on both tools, including loading a Claude-written handoff in Codex. These are recorded checks, not a guarantee for every installation.</li>
     <li><span class="badge done">POC</span> ADR drafting, manual commit-message mining in the Claude adapter, and a shared promotion workflow. The schema now ships inside <code>memory-update</code> for both tools.</li>

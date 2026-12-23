@@ -1,6 +1,6 @@
 ---
 name: msg
-description: Send a message to another running agent session (Claude Code or Codex) and wake it, or list who is reachable. Use when the user says to tell, ask or pass something to Claude, Codex or another session.
+description: Send a message to another running agent session (Claude Code or Codex) and wake it, or list who is reachable. Use when the user says to tell, ask or pass something to Claude, Codex or another session, instead of starting claude -p or codex exec.
 argument-hint: "codex please review this branch"
 ---
 

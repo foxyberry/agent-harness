@@ -51,6 +51,25 @@ content; it is read-only.
 
 ---
 
+## 0.18.0
+
+Claude Code and Codex sessions that are running can now message each other
+([#177](https://github.com/foxyberry/agent-harness/issues/177)). Say "tell codex to review this
+branch", or use the new `/msg` skill. The other agent wakes up and its answer arrives by itself.
+
+- No server, account or key. Waiting costs nothing; reading a message costs one turn.
+- `agent-msg link <ssh name>` adds another of your machines.
+- Other tools can take part with `agent-msg join <name>`.
+- `agent-msg off` stops all messages on the machine.
+
+After the update, start new sessions in both tools. A Claude session that was already open cannot
+receive messages, and a Codex one can receive but not answer. The Codex hooks did not change. Use and limits:
+[agent-messaging.md](agent-messaging.md).
+
+Both manifests are 0.18.0. **Close your Codex sessions first**, then use the update commands above.
+
+---
+
 ## 0.17.1
 
 Superseded ADRs now show their replacement in routed memory and in retrospective decision-chain

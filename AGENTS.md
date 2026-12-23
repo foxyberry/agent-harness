@@ -72,7 +72,11 @@ cross-platform use and external distribution).
   `.claude/memory/` as the reference for `/template-check`, which reports what an adopted project
   lacks or has with different content and never writes (#132).
 
-Installation differs per tool, but the **user-facing command names stay identical**: `/handoff-save`, `/handoff-load`, `/fw`, `/fw-both`, `/history`, `/feedback-review`, `/memory-update`, `/template-check`.
+Installation differs per tool, but the **user-facing command names stay identical**: `/handoff-save`, `/handoff-load`, `/fw`, `/fw-both`, `/history`, `/feedback-review`, `/memory-update`, `/msg`, `/template-check`.
+
+`msg` sends to another running session. Both adapters also register the same script as MCP tools
+(`.mcp.json`), because the Codex shell sandbox blocks sending. In Claude, the background hook
+`message-wait` receives. Use and limits: `docs/agent-messaging.md`.
 
 **handoff vs fw vs fw-both**: `handoff-save/load` = the portable canonical record a human commits explicitly (works across machines). `fw` = the fallback that reconstructs state from session logs (Claude `.jsonl` / Codex rollout) even when nothing was saved (same machine, for switching tools). The rendered `fw` passes the **opposite tool** as the `--from` default, so the current session cannot select itself. `fw-both` = the variant that reads **both Claude and Codex logs at once** (`fw --from both`) — use it when work is scattered across tools and you want to resume from the combination. The rendered `fw-both` passes `--current <current tool>` (rendered per adapter as claude or codex at build time) so that only **the current tool's live session** is excluded (the other tool's latest log is the immediately preceding work, so it is kept). In all three, **the current git state wins**.
 
