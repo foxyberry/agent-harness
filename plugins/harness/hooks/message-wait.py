@@ -84,6 +84,7 @@ def main():
                                      starting=data.get("hook_event_name") == "SessionStart")
         if not session:
             return 0
+        am.install_command()
         text = wait(am, session, data.get("transcript_path") or "")
     except Exception:
         return 0
