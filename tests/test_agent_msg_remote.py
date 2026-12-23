@@ -303,6 +303,13 @@ class RemoteTest(unittest.TestCase):
     def test_repository_addresses(self):
         same = {am.project_origin(self.a), am.project_origin(self.b)}
         self.assertEqual(same, {"github.com/me/app"})
+        for i, (url, expected) in enumerate((
+                ("git@one.example:team/app@2.git", "one.example/team/app@2"),
+                ("https://me:key@two.example/team/app@2.git", "two.example/team/app@2"),
+                ("ssh://git@one.example:2222/team/app@2", "one.example/team/app@2"),
+                ("https://github.com/Me/App/", "github.com/me/app"))):
+            with self.subTest(url=url):
+                self.assertEqual(am.project_origin(self.repo(self.root / str(i), url)), expected)
         upper = self.repo(self.root / "one", "ssh://git@Git.example.com/team/App.git")
         lower = self.repo(self.root / "two", "git@git.example.com:team/app.git")
         self.assertEqual([am.project_origin(p) for p in (upper, lower)],

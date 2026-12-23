@@ -204,7 +204,11 @@ def project_origin(cwd):
     except (OSError, subprocess.SubprocessError):
         return ""
     # git@host:owner/repo.git, https://user@host/owner/repo and ssh://... are the same place.
-    url = re.sub(r"^[A-Za-z+]+://", "", url).split("@")[-1].replace(":", "/", 1)
+    if "://" in url:
+        url = re.sub(r"^([^/]*):\d+/", r"\1/", url.split("://", 1)[1])      # without the port
+        url = re.sub(r"^[^/]*@", "", url)
+    else:
+        url = re.sub(r"^[^/:]*@", "", url).replace(":", "/", 1)
     host, slash, path = re.sub(r"(\.git)?/*$", "", url).partition("/")
     host = host.lower()
     # Other servers can have App and app as two repositories.
