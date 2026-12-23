@@ -234,6 +234,21 @@ class RecipientTest(Base):
                                           "TZ": "America/New_York"}):
             self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
 
+    def test_session_resumed_during_a_listing_is_kept(self):
+        gone = subprocess.Popen(["sleep", "60"])
+        self.claude("claude-a", self.a, pid=gone.pid)
+        gone.kill()
+        gone.wait()
+        stale = am._read_all(os.path.join(am.home(), "sessions"))
+        self.claude("claude-a", self.a)                       # resumed after the list was read
+        with mock.patch.object(am, "_read_all", lambda folder: stale):
+            self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
+        self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
+
+    def test_title_stays_on_one_line(self):
+        self.assertNotIn("\n", am.describe({"id": "x", "tool": "codex", "project": "",
+                                            "title": "a\nb"}))
+
     def test_reused_pid_is_not_the_old_session(self):
         record = self.claude("claude-x", self.a)
         path = os.path.join(am.home(), "sessions", "claude-x.json")

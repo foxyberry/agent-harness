@@ -410,9 +410,15 @@ def sessions():
     folder, rows = _dir("sessions"), []
     for s in _read_all(folder):
         if s.get("tool") == "claude" and not _alive(s):
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(folder, _safe_id(s["id"]) + ".json"))
-            continue
+            path = os.path.join(folder, _safe_id(s["id"]) + ".json")
+            with _lock("sessions"):
+                # Read again: the session may have been resumed since the list was read.
+                s = _read(path)
+                if not s:
+                    continue
+                if not _alive(s):
+                    os.unlink(path)
+                    continue
         rows.append(s)
     return rows + codex_sessions()
 
@@ -449,7 +455,7 @@ def describe(s, now=None):
     line = "%-7s %s  %s" % (s["tool"], s["id"], project_name(s["project"]) if s["project"] else "-")
     line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
     if s.get("title"):
-        line += "  " + s["title"][:60]
+        line += "  " + " ".join(s["title"].split())[:60]
     return line
 
 
@@ -689,7 +695,7 @@ def take(session, limit=20):
 # ---------- command line ----------
 
 def _print_sent(msg, target):
-    title = ', "%s"' % target["title"][:60] if target.get("title") else ""
+    title = ', "%s"' % " ".join(target["title"].split())[:60] if target.get("title") else ""
     print("sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"]))
     if msg["status"] == "unknown":
         print("It may have arrived. Check with the recipient before sending it again.")
