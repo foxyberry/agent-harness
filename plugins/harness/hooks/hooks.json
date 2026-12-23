@@ -9,10 +9,15 @@
     ],
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/project-memory-index.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] },
-      { "hooks": [ { "type": "command", "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/pr-merge-reflect.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] }
+      { "hooks": [ { "type": "command", "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/pr-merge-reflect.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] },
+      { "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 604800, "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/message-wait.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 604800, "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/message-wait.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/pr-merge-reflect.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] }
+      { "hooks": [ { "type": "command", "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/pr-merge-reflect.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] },
+      { "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 604800, "command": "p=\"${CLAUDE_PLUGIN_ROOT}/hooks/message-wait.py\"; if [ -f \"$p\" ]; then python3 \"$p\"; fi" } ] }
     ]
   }
 }

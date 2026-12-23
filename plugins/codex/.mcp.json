@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent-msg": {
+      "command": "python3",
+      "args": ["./mcp/agent_msg.py", "mcp"],
+      "cwd": "."
+    }
+  }
+}
