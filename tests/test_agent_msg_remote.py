@@ -262,6 +262,7 @@ class RemoteTest(unittest.TestCase):
         am.link("mini")
         args = json.loads((self.root / "ssh-args").read_text())
         self.assertIn("BatchMode=yes", args)
+        self.assertIn("-T", args)
         # Said explicitly: the user's own ssh settings may accept new keys.
         self.assertIn("StrictHostKeyChecking=yes", args)
         self.assertIn("VerifyHostKeyDNS=no", args)

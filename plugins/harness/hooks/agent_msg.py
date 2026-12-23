@@ -45,6 +45,13 @@ CODEX_TIMEOUT = 30
 CODEX_ASK_TIMEOUT = 2      # asking Codex which sessions are open; normally a few ms
 CODEX_JUST_USED = 600      # seconds; see `resolve`
 CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
+# Said explicitly, because the user's own ssh settings for a machine may differ. The first three
+# are about trust. The others would break a call that runs one command and reads its output: a
+# preset command, port forwards that are already in use, and a shared connection that keeps
+# running in the background and holds the output open.
+SSH_OPTIONS = ("BatchMode=yes", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
+               "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
+               "ConnectTimeout=8")
 SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
 HAND_TRIES = 3             # times a Claude session is woken for the same message
 
@@ -862,8 +869,7 @@ def _ssh(target, operation, request):
         raise MsgError("not an SSH name: %r" % target)
     try:
         r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-             "-o", "VerifyHostKeyDNS=no", "-o", "ConnectTimeout=8", "--", target,
+            ["ssh", "-T", *(a for o in SSH_OPTIONS for a in ("-o", o)), "--", target,
              '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation],
             input=json.dumps(request), capture_output=True, text=True, timeout=SSH_TIMEOUT)
     except subprocess.TimeoutExpired:
