@@ -126,7 +126,8 @@ chmod +x plugins/harness/hooks/*.py
   printf '%s\n' "$(message_wait_hook)"
   printf '%s\n' '    ],'
   printf '%s\n' '    "UserPromptSubmit": ['
-  printf '      { "hooks": [ { "type": "command", "command": "%s" } ] }\n' "$(hook_command pr-merge-reflect.py)"
+  printf '      { "hooks": [ { "type": "command", "command": "%s" } ] },\n' "$(hook_command pr-merge-reflect.py)"
+  printf '%s\n' "$(message_wait_hook)"
   printf '%s\n' '    ]'
   printf '%s\n' '  }'
   printf '%s\n' '}'

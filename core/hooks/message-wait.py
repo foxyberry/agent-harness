@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """message-wait — wakes this Claude session when another agent sends it a message.
 
-Runs on SessionStart and Stop as a background hook (`asyncRewake`): it waits for a file in the
+Runs on SessionStart, UserPromptSubmit and Stop as a background hook (`asyncRewake`): it waits for a file in the
 session's mailbox and exits with code 2, which makes Claude Code show the text to Claude and
 start a turn when the session is idle. Between messages it only sleeps; no model is called.
 
 Codex does not need this hook. `codex queue` wakes it.
 
-- **One waiter per session.** Every Stop starts this hook again, so a new waiter replaces the
-  one before it.
+- **One waiter per session.** Each of these events starts this hook again, so a new waiter
+  replaces the one before it.
+- **Why UserPromptSubmit.** A waiter ends when it delivers. Stop does not run when the user
+  presses Esc, so the next waiter has to start at the beginning of the turn. UserPromptSubmit
+  also runs for the turn that a message starts.
 - **Interactive sessions only.** `claude -p` does not exit while this hook runs (measured:
   48 s late), and a one-shot run has nobody to message.
 - **Handing over is not reading.** A message counts as read only when its id shows up in the

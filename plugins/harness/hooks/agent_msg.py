@@ -219,7 +219,7 @@ def register_claude(session_id, cwd, pid, starting=True):
         for old in same:
             if old["id"] != session_id:
                 # A failed move raises and keeps the old record, so the next registration
-                # (every Stop) moves what is left.
+                # (every turn) moves what is left.
                 for box in ("mail", "handed"):
                     source, target = _dir(box, _safe_id(old["id"])), _dir(box, session_id)
                     for name in os.listdir(source):

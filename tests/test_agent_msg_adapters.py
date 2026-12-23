@@ -101,6 +101,18 @@ class WakeTest(Base):
         am.send("claude", "hi", me=self.sender)
         self.assertEqual(second.wait(10), 2)
 
+    def test_interrupted_turn_leaves_a_waiter(self):
+        """Esc runs no Stop hook. The waiter from the start of the turn has to be enough."""
+        owner = self.owner()
+        first = self.hook("SessionStart", pid=owner.pid)
+        self.waiting()
+        am.send("claude", "one", me=self.sender)
+        self.assertEqual(first.wait(10), 2)
+        second = self.hook("UserPromptSubmit", pid=owner.pid)    # the turn that "one" started
+        am.send("claude", "two", me=self.sender)
+        self.assertEqual(second.wait(10), 2)
+        self.assertIn("two", second.stderr.read())
+
     def test_waiter_ends_with_its_session(self):
         owner = self.owner()
         p = self.hook(pid=owner.pid)
