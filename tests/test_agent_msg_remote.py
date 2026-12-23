@@ -171,6 +171,19 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):
             am.retry(msg["id"])
 
+    def test_retry_that_is_interrupted_is_uncertain_afterwards(self):
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        self.mode("down")
+        with self.assertRaisesRegex(am.MsgError, "Nothing was sent"):
+            am.send("codex@mini", "hi", me=self.me, rows=[])
+        mid = self.log()[0]["id"]
+        with mock.patch.object(am, "_ssh", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                am.retry(mid)
+        with self.assertRaisesRegex(am.MsgError, "may have arrived"):
+            am.retry(mid)
+
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)
         self.codex(self.there, "codex-two", self.repo(self.there / "clone",

@@ -960,7 +960,9 @@ def retry(mid):
         raise MsgError("no message to another machine with id %s" % mid)
     if msg["status"] not in ("failed", "unknown", "sending"):
         raise MsgError("message %s was already delivered [%s]" % (mid, msg["status"]))
-    return _push(msg, certain=msg["status"] == "failed")
+    certain = msg["status"] == "failed"
+    _set_status(mid, "sending")          # so a retry that is interrupted counts as uncertain
+    return _push(msg, certain=certain)
 
 
 def _remote_operation(operation, request):
