@@ -201,6 +201,11 @@ def register_claude(session_id, cwd, pid):
             record["previous"] += [old["id"]] + old.get("previous", [])
         record["previous"] = [i for i in dict.fromkeys(record["previous"]) if i != session_id]
         _write(os.path.join(folder, session_id + ".json"), record)
+        # A cleared session that is resumed elsewhere owns its id again.
+        for s in _read_all(folder):
+            if session_id in (s.get("previous") or []):
+                s["previous"].remove(session_id)
+                _write(os.path.join(folder, _safe_id(s["id"]) + ".json"), s)
         for old in same:
             if old["id"] != session_id:
                 source, target = _dir("mail", _safe_id(old["id"])), _dir("mail", session_id)
@@ -320,7 +325,11 @@ class _CodexService:
 
 def codex_open():
     """Codex sessions open right now. Empty when the service is off or cannot be asked: an
-    older Codex, or one started with `--no-daemon`."""
+    older Codex, or one started with `--no-daemon`. A partial answer counts as none, because it
+    could make one of two open sessions look like the only one.
+
+    Limit: Codex keeps a closed session loaded for about a minute and does not say so. During
+    that minute it still counts as open, which is why the sender is told who was chosen."""
     service, rows = None, []
     try:
         service = _CodexService()
@@ -331,7 +340,7 @@ def codex_open():
                              "title": t.get("name") or "",
                              "updated": float(t.get("updatedAt") or time.time())})
     except (OSError, ValueError, TypeError, AttributeError, struct.error):
-        return rows
+        return []
     finally:
         if service:
             service.sock.close()
@@ -661,7 +670,8 @@ def take(session, limit=20):
 # ---------- command line ----------
 
 def _print_sent(msg, target):
-    print("sent %s to %s [%s]" % (msg["id"], _who(target), msg["status"]))
+    title = ', "%s"' % target["title"][:60] if target.get("title") else ""
+    print("sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"]))
     if msg["status"] == "unknown":
         print("It may have arrived. Check with the recipient before sending it again.")
 

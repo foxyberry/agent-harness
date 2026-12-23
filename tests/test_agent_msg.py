@@ -128,6 +128,8 @@ class FakeService:
                         result = {"data": list(self.threads)}
                     elif req["method"] == "thread/read":
                         result = {"thread": self.threads[req["params"]["threadId"]]}
+                        if result["thread"] is None:
+                            break                    # the connection drops here
                     for obj in ({"method": "note", "params": {}}, {"id": req["id"],
                                                                    "result": result}):
                         out = json.dumps(obj).encode()
@@ -189,6 +191,11 @@ class RecipientTest(Base):
         FakeService(self, self.root / "codex", threads)
         self.assertEqual([(s["id"], s["cwd"], s["open"]) for s in am.codex_open()],
                          [("t-main", self.a, True)])
+
+    def test_partial_answer_from_the_codex_service_is_not_used(self):
+        FakeService(self, self.root / "codex", {
+            "t-one": {"source": "cli", "cwd": self.a, "updatedAt": 5}, "t-two": None})
+        self.assertEqual(am.codex_open(), [])
 
     def test_silent_codex_service_does_not_block_sending(self):
         FakeService(self, self.root / "codex", None)
@@ -338,6 +345,17 @@ class DeliveryTest(Base):
         msg, target = am.send("claude-a", "hi", me=self.me(self.a))
         self.assertEqual(target["id"], "claude-a")
         self.assertEqual([m["id"] for m in am.take({"id": "claude-a"})], [msg["id"]])
+
+    def test_former_id_gives_no_access_after_it_is_resumed(self):
+        self.codex("codex-a", self.a)
+        first = self.claude("claude-a", self.a)
+        self.claude("claude-b", self.a, pid=first["pid"])
+        self.claude("claude-a", self.a)
+        msg, _ = am.send("claude-a", "private", me=self.me(self.a, "codex-a"))
+        cleared = [s for s in am.sessions() if s["id"] == "claude-b"][0]
+        self.assertEqual(am.inbox(cleared), [])
+        with self.assertRaisesRegex(am.MsgError, "not addressed"):
+            am.send(None, "x", me=cleared, reply_to=msg["id"])
 
     def test_taken_mail_is_returned_when_its_status_cannot_be_saved(self):
         box = am.join("openclaw")
