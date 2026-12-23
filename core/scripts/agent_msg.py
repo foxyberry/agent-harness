@@ -133,7 +133,10 @@ def _require_enabled():
 def _ps(pid, field):
     try:
         r = subprocess.run(["ps", "-o", field + "=", "-p", str(int(pid))],
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True, timeout=5,
+                           # Dates follow the caller's language and time zone. Sessions compare
+                           # them with each other, so both are fixed here.
+                           env=dict(os.environ, LC_ALL="C", TZ="UTC"))
         return r.stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
@@ -213,8 +216,20 @@ def register_claude(session_id, cwd, pid):
                 # (every Stop) moves what is left.
                 for name in os.listdir(source):
                     os.replace(os.path.join(source, name), os.path.join(target, name))
+                _readdress(old["id"], session_id)
                 os.unlink(os.path.join(folder, old["id"] + ".json"))
     return record
+
+
+def _readdress(old, new):
+    """Move the message history along with a cleared session. Whoever holds the history can
+    answer it, even after the old id is resumed somewhere else."""
+    for m in _read_all(_dir("log")):
+        if old in (m["to"]["id"], m["from"]["id"]):
+            for side in ("to", "from"):
+                if m[side]["id"] == old:
+                    m[side]["id"] = new
+            _write(_log_path(m["id"]), m)
 
 
 def join(name):
@@ -319,7 +334,9 @@ class _CodexService:
         while time.time() < deadline:
             answer = self._receive()
             if answer.get("id") == self.calls and "method" not in answer:
-                return answer.get("result") or {}
+                if "result" not in answer:
+                    raise OSError("the Codex service refused %s" % method)
+                return answer["result"] or {}
         raise OSError("the Codex service did not answer")
 
 
@@ -570,7 +587,9 @@ def _to_mailbox(msg):
         rows = _read_all(_dir("sessions"))
         rows = [s for s in rows if s["id"] == sid] or [s for s in rows if sid in _ids(s)]
         if rows:
-            _write(os.path.join(_dir("mail", _safe_id(rows[0]["id"])), msg["id"] + ".json"), msg)
+            msg["to"]["id"] = _safe_id(rows[0]["id"])
+            _set_status(msg["id"], "sending", to=msg["to"])
+            _write(os.path.join(_dir("mail", msg["to"]["id"]), msg["id"] + ".json"), msg)
             return "waiting"
     raise MsgError("that session has ended")
 
@@ -586,7 +605,7 @@ def deliver(msg):
         known = _read(_log_path(mid))
         if known and known.get("status") != "failed":
             return "unknown" if known["status"] == "sending" else known["status"]
-        msg = dict(msg, status="sending", received=time.time())
+        msg = dict(msg, status="sending", received=time.time(), to=dict(msg["to"]))
         _write(_log_path(mid), msg)
         try:
             status = (_to_codex if msg["to"]["tool"] == "codex" else _to_mailbox)(msg)
@@ -632,7 +651,7 @@ def send(to, text, me=None, reply_to=None, rows=None):
         if not original:
             raise MsgError("no message with id %s (messages are kept for %d days)"
                            % (reply_to, LOG_DAYS))
-        if original["to"]["id"] not in _ids(me):
+        if original["to"]["id"] != me["id"]:
             raise MsgError("message %s was not addressed to this session" % reply_to)
         if original["from"]["tool"] == "cli":
             raise MsgError("that message came from a terminal command, which cannot be answered")
@@ -649,7 +668,7 @@ def send(to, text, me=None, reply_to=None, rows=None):
 
 def inbox(session, limit=20):
     """Recent messages addressed to a session, oldest first. Changes nothing."""
-    rows = [m for m in _read_all(_dir("log")) if m.get("to", {}).get("id") in _ids(session)]
+    rows = [m for m in _read_all(_dir("log")) if m.get("to", {}).get("id") == session["id"]]
     return sorted(rows, key=lambda m: m.get("ts", 0))[-limit:]
 
 

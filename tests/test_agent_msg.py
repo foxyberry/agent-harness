@@ -130,8 +130,10 @@ class FakeService:
                         result = {"thread": self.threads[req["params"]["threadId"]]}
                         if result["thread"] is None:
                             break                    # the connection drops here
-                    for obj in ({"method": "note", "params": {}}, {"id": req["id"],
-                                                                   "result": result}):
+                    answer = {"id": req["id"], "result": result}
+                    if result.get("thread") == "error":
+                        answer = {"id": req["id"], "error": {"code": -32600, "message": "no"}}
+                    for obj in ({"method": "note", "params": {}}, answer):
                         out = json.dumps(obj).encode()
                         size = (bytes([len(out)]) if len(out) < 126
                                 else b"\x7e" + struct.pack(">H", len(out)))
@@ -197,6 +199,11 @@ class RecipientTest(Base):
             "t-one": {"source": "cli", "cwd": self.a, "updatedAt": 5}, "t-two": None})
         self.assertEqual(am.codex_open(), [])
 
+    def test_error_from_the_codex_service_is_not_an_empty_session(self):
+        FakeService(self, self.root / "codex", {
+            "t-one": {"source": "cli", "cwd": self.a, "updatedAt": 5}, "t-two": "error"})
+        self.assertEqual(am.codex_open(), [])
+
     def test_silent_codex_service_does_not_block_sending(self):
         FakeService(self, self.root / "codex", None)
         self.codex("codex-a", self.a)
@@ -220,6 +227,12 @@ class RecipientTest(Base):
         p.kill()
         p.wait()
         self.assertEqual(am.sessions(), [])
+
+    def test_sender_with_another_language_still_sees_the_session(self):
+        self.claude("claude-a", self.a)
+        with mock.patch.dict(os.environ, {"LC_ALL": "en_GB.UTF-8", "LANG": "ko_KR.UTF-8",
+                                          "TZ": "America/New_York"}):
+            self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
 
     def test_reused_pid_is_not_the_old_session(self):
         record = self.claude("claude-x", self.a)
@@ -337,6 +350,7 @@ class DeliveryTest(Base):
         msg, _ = am.send("claude", "hi", me=self.me(self.a), rows=rows)
         self.assertTrue(os.path.exists(
             os.path.join(am.home(), "mail", "claude-b", msg["id"] + ".json")))
+        self.assertEqual([m["id"] for m in am.inbox({"id": "claude-b"})], [msg["id"]])
 
     def test_resumed_session_gets_its_own_mail_after_clear(self):
         first = self.claude("claude-a", self.a)
@@ -430,6 +444,14 @@ class ReplyTest(Base):
         first = self.claude("claude-a", self.a)
         msg, _ = am.send("claude", "question", me=self.me(self.a, "codex-a"))
         second = self.claude("claude-b", self.a, pid=first["pid"])
+        self.assertEqual(am.send(None, "ok", me=second, reply_to=msg["id"])[1]["id"], "codex-a")
+
+    def test_history_can_be_answered_after_the_old_id_is_resumed(self):
+        self.codex("codex-a", self.a)
+        first = self.claude("claude-a", self.a)
+        msg, _ = am.send("claude", "question", me=self.me(self.a, "codex-a"))
+        second = self.claude("claude-b", self.a, pid=first["pid"])
+        self.claude("claude-a", self.a)
         self.assertEqual(am.send(None, "ok", me=second, reply_to=msg["id"])[1]["id"], "codex-a")
 
     def test_reply_reaches_a_sender_that_was_cleared(self):
