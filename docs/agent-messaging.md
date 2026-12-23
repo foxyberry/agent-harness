@@ -21,9 +21,9 @@ are one project. When several sessions match, the agent shows the list and asks.
 yourself, say "who can you message?" or type `/msg`.
 
 A closed Codex conversation can receive a message too. It works on it in the background and can
-answer, but you see that only after you resume it. The sender is told when this happens. To follow
-along on screen, keep a Codex session open. A session that was closed less than a minute ago still
-counts as open.
+answer, but you see that only after you resume it. The sender is told so when the conversation was
+last used more than 10 minutes ago. To follow along on screen, keep a Codex session open. A session
+that was closed less than a minute ago still counts as open.
 
 ## From a terminal
 
