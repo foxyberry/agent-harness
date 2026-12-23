@@ -34,7 +34,9 @@ r = subprocess.run(["sh", "-c", sys.argv[-1]], input=sys.stdin.read(), text=True
 if mode == "lost-once":
     open(root + "/mode", "w").write("ok")
     sys.exit(255)
-if mode == "lost":
+if mode in ("lost", "lost-then-down"):
+    if mode == "lost-then-down":
+        open(root + "/mode", "w").write("down")
     sys.exit(255)
 sys.stdout.write("Welcome to mini\n" + r.stdout)
 sys.stderr.write(r.stderr)
@@ -151,6 +153,32 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "already delivered"):
             am.retry(mid)
 
+    def test_a_failed_repeat_does_not_claim_that_nothing_was_sent(self):
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        self.mode("lost-then-down")
+        with self.assertRaisesRegex(am.MsgError, "may have arrived"):
+            am.send("codex@mini", "hi", me=self.me, rows=[])
+        with self.assertRaisesRegex(am.MsgError, "may have arrived"):    # still down
+            am.retry(self.log()[0]["id"])
+
+    def test_two_clones_there_are_listed_not_guessed(self):
+        self.codex(self.there, "codex-one", self.b)
+        self.codex(self.there, "codex-two", self.repo(self.there / "clone",
+                                                      "https://github.com/me/app"))
+        am.link("mini")
+        with self.assertRaisesRegex(am.MsgError, "(?s)codex-(one|two).*codex-(one|two)"):
+            am.send("codex@mini", "hi", me=self.me, rows=[])
+
+    def test_same_mailbox_name_on_both_machines(self):
+        me = am.join("openclaw")
+        with self.at(self.there):
+            am.join("openclaw")
+        am.link("mini")
+        am.send("openclaw@mini", "hello", me=me, rows=[])
+        with self.at(self.there):
+            self.assertEqual([m["text"] for m in am.take(am._named("openclaw"))], ["hello"])
+
     def test_unreachable_machine_says_what_to_do(self):
         for mode, expected in (("key", "host key"), ("denied", "without a password"),
                                ("down", "cannot connect")):
@@ -177,7 +205,8 @@ class RemoteTest(unittest.TestCase):
         am.link("mini")
         args = json.loads((self.root / "ssh-args").read_text())
         self.assertIn("BatchMode=yes", args)
-        self.assertNotIn("StrictHostKeyChecking", " ".join(args))
+        # Said explicitly: the user's own ssh settings may accept new keys.
+        self.assertIn("StrictHostKeyChecking=yes", args)
         for bad in ("-oProxyCommand=x", "a b", "$(x)", ""):
             with self.subTest(bad=bad), self.assertRaises(am.MsgError):
                 am.link(bad, name="x")

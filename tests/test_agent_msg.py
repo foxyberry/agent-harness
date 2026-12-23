@@ -245,6 +245,12 @@ class RecipientTest(Base):
             self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
         self.assertEqual([s["id"] for s in am.sessions()], ["claude-a"])
 
+    def test_sender_hears_when_the_codex_session_is_not_open(self):
+        self.codex("codex-a", self.a)
+        msg, target = am.send("codex", "hi", me=self.me(self.a))
+        self.assertIn("does not seem to be open", am._sent_text(msg, target))
+        self.assertNotIn("does not seem", am._sent_text(msg, dict(target, open=True)))
+
     def test_title_stays_on_one_line(self):
         self.assertNotIn("\n", am.describe({"id": "x", "tool": "codex", "project": "",
                                             "title": "a\nb"}))

@@ -499,14 +499,16 @@ def resolve(to, me, rows):
 
     A tool name only ever picks a session of the **same project**. Another project's session
     has to be named by id, so a message cannot land there by accident."""
-    others = [s for s in rows if s["id"] != me["id"]]
+    # Two machines can use the same mailbox name, so a sender elsewhere is never "myself".
+    others = [s for s in rows if s["id"] != me["id"] or me.get("node")]
     # A current id comes before a former one: a cleared session can be resumed elsewhere.
     exact = [s for s in others if s["id"] == to] or [s for s in others if to in _ids(s)]
     if exact:
         return exact[0]
     named = [s for s in others if s["tool"] == to]
     if to in ("claude", "codex"):
-        here = [s for s in named if s["project"] and s["project"] == me["project"]]
+        projects = me.get("projects") or {me["project"]}
+        here = [s for s in named if s["project"] and s["project"] in projects]
         if to == "codex":
             # Sessions known to be open come first, then the ones used recently.
             here = ([s for s in here if s.get("open")]
@@ -515,8 +517,10 @@ def resolve(to, me, rows):
         if len(here) == 1:
             return here[0]
         if here:
-            raise MsgError("several %s sessions match in this project. Send to one id:\n%s"
-                           % (to, _listing(here)))
+            closed = (" None of them is open now."
+                      if to == "codex" and not any(s.get("open") for s in here) else "")
+            raise MsgError("several %s sessions match in this project.%s Send to one id:\n%s"
+                           % (to, closed, _listing(here)))
         if named:
             raise MsgError("no %s session in this project. To reach another project, send to "
                            "its id:\n%s" % (to, _listing(named[:10])))
@@ -841,7 +845,8 @@ def _ssh(target, operation, request):
         raise MsgError("not an SSH name: %r" % target)
     try:
         r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", target,
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+             "-o", "ConnectTimeout=8", "--", target,
              '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation],
             input=json.dumps(request), capture_output=True, text=True, timeout=SSH_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -913,15 +918,18 @@ def _push(msg):
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
                "origin": msg["origin"]}
+    # Once an attempt may have arrived, a later one that cannot connect proves nothing.
+    certain = msg["status"] != "unknown"
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
         except Unreachable:
             raise
         except MsgError:                    # it may have arrived: ask again with the same id
+            certain = False
             answer = _ssh(msg["remote"], "deliver", request)
     except MsgError as e:
-        certain = isinstance(e, Unreachable)
+        certain = certain and isinstance(e, Unreachable)
         _set_status(msg["id"], "failed" if certain else "unknown")
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
@@ -965,16 +973,15 @@ def _remote_operation(operation, request):
           "project": "", "one_way": sender.get("one_way", False)}
     origin = request.get("origin")
     if origin:
-        for s in rows:
-            if s.get("cwd") and project_origin(s["cwd"]) == origin:
-                me["project"] = s["project"]
-                break
+        # One machine can have several clones of the repository.
+        me["projects"] = {s["project"] for s in rows
+                          if s.get("cwd") and project_origin(s["cwd"]) == origin}
     target = resolve(str(request["spec"]), me, rows)
     msg = {"id": _safe_id(request["id"]), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": int(request.get("hop") or 0),
            "reply_to": str(request.get("reply_to") or "")}
     _check_limits(me, target, msg["hop"])
-    return {"to": _brief(target), "status": deliver(msg)}
+    return {"to": dict(_brief(target), open=bool(target.get("open"))), "status": deliver(msg)}
 
 
 def remote_peers(name):
@@ -1061,6 +1068,9 @@ def _sent_text(msg, target):
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
+    elif target["tool"] == "codex" and not target.get("open"):
+        text += ("\nThis Codex session does not seem to be open. It works on the message in the "
+                 "background, and your user sees that only after resuming it. Tell them.")
     return text
 
 
