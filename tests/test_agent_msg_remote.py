@@ -206,6 +206,19 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "too old"):
             am.retry(msg["id"])
 
+    def test_old_messages_are_removed_on_both_machines(self):
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        old = time.time() - 15 * 86400
+        paths = []
+        for home in (self.here, self.there):
+            with self.at(home):
+                paths.append(am._log_path("old"))
+                am._write(paths[-1], {"id": "old", "from": {"id": "x"}, "to": {"id": "y"}})
+            os.utime(paths[-1], (old, old))
+        am.send("codex@mini", "hi", me=self.me, rows=[])
+        self.assertEqual([os.path.exists(p) for p in paths], [False, False])
+
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)
         self.codex(self.there, "codex-two", self.repo(self.there / "clone",

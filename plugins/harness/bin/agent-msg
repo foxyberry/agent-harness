@@ -928,6 +928,7 @@ def _send_remote(to, text, me, hop, reply_to):
     with _lock("send-" + _safe_id(me["id"])):
         _check_limits(me, target, hop)
         _write(_log_path(msg["id"]), msg)
+    prune()
     return _push(msg)
 
 
@@ -987,6 +988,7 @@ def _remote_operation(operation, request):
     if request.get("node") != _node():      # the SSH name was given to another machine
         raise MsgError("this is a different machine than the one that was linked. Your user can "
                        "link it again: agent-msg link <SSH name>")
+    prune()
     known = _read(_log_path(request["id"]))
     if known:                                # a repeat: report it, choose nobody again
         return {"to": _brief(known["to"]), "status": deliver(known)}
