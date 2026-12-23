@@ -8,6 +8,7 @@ How a message travels on one machine:
 - **To Claude**: a file in this user's mailbox folder. A background hook in the Claude session
   waits for that file (see `wait`), then wakes the session.
 - **To any other tool**: a named mailbox (`join`) that the tool reads with `inbox --as`.
+- **To another machine**: the same script there, started over SSH that already works (`link`).
 
 Nothing runs all the time, and relaying a message never calls a model. The only cost is the
 turn in which the recipient reads it.
@@ -32,14 +33,26 @@ import subprocess
 import sys
 import time
 
+VERSION = 1                # of this script; the shared copy in ~/.agent-harness/bin never goes back
 MAX_TEXT = 8000            # characters in one message
 MAX_HOPS = 12              # replies in one chain before a person has to step in
 MAX_PER_HOUR = 30          # messages from one session to another
 LOG_DAYS = 14              # how long delivered messages stay readable
+RETRY_DAYS = 7             # well below LOG_DAYS: the log is what stops a second delivery
 CODEX_ACTIVE_HOURS = 2     # a Codex session used this recently counts as in use
 CODEX_SEEN_DAYS = 7        # older Codex sessions are not offered
 CODEX_TIMEOUT = 30
 CODEX_ASK_TIMEOUT = 2      # asking Codex which sessions are open; normally a few ms
+CODEX_JUST_USED = 600      # seconds; see `resolve`
+CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
+# Said explicitly, because the user's own ssh settings for a machine may differ. The first three
+# are about trust. The others would break a call that runs one command and reads its output: a
+# preset command, port forwards that are already in use, and a shared connection that keeps
+# running in the background and holds the output open.
+SSH_OPTIONS = ("BatchMode=yes", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
+               "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
+               "ConnectTimeout=8")
+SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
 HAND_TRIES = 3             # times a Claude session is woken for the same message
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -180,6 +193,26 @@ def project_key(cwd):
     except (OSError, subprocess.SubprocessError):
         pass
     return os.path.realpath(cwd)
+
+
+def project_origin(cwd):
+    """The repository's address, the only name a project has in common on two machines."""
+    try:
+        r = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=cwd or None,
+                           capture_output=True, text=True, timeout=5)
+        url = r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    # git@host:owner/repo.git, https://user@host/owner/repo and ssh://... are the same place.
+    if "://" in url:
+        url = re.sub(r"^([^/]*):\d+/", r"\1/", url.split("://", 1)[1])      # without the port
+        url = re.sub(r"^[^/]*@", "", url)
+    else:
+        url = re.sub(r"^[^/:]*@", "", url).replace(":", "/", 1)
+    host, slash, path = re.sub(r"(\.git)?/*$", "", url).partition("/")
+    host = host.lower()
+    # Other servers can have App and app as two repositories.
+    return host + slash + (path.lower() if host in CASELESS_HOSTS else path)
 
 
 def project_name(key):
@@ -361,7 +394,9 @@ def codex_open():
         for sid in service.call("thread/loaded/list", {}).get("data") or []:
             t = service.call("thread/read", {"threadId": sid}).get("thread") or {}
             if t.get("source") in ("cli", "vscode") and _ID.match(str(sid)):
+                blocked = "waitingOnApproval" in ((t.get("status") or {}).get("activeFlags") or [])
                 rows.append({"id": sid, "tool": "codex", "cwd": t.get("cwd") or "", "open": True,
+                             "blocked": blocked,
                              "title": t.get("name") or "",
                              "updated": float(t.get("updatedAt") or time.time())})
     except (OSError, ValueError, TypeError, AttributeError, struct.error):
@@ -468,7 +503,10 @@ def describe(s, now=None):
     ago = "%dm" % (age // 60) if age < 7200 else ("%dh" % (age // 3600) if age < 172800
                                                   else "%dd" % (age // 86400))
     line = "%-7s %s  %s" % (s["tool"], s["id"], project_name(s["project"]) if s["project"] else "-")
-    line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
+    if s.get("blocked"):
+        line += "  (waits for an approval)"
+    else:
+        line += "  (open)" if s.get("open") or s["tool"] == "claude" else "  (seen %s ago)" % ago
     if s.get("title"):
         line += "  " + " ".join(s["title"].split())[:60]
     return line
@@ -483,24 +521,34 @@ def resolve(to, me, rows):
 
     A tool name only ever picks a session of the **same project**. Another project's session
     has to be named by id, so a message cannot land there by accident."""
-    others = [s for s in rows if s["id"] != me["id"]]
+    # Two machines can use the same mailbox name, so a sender elsewhere is never "myself".
+    others = [s for s in rows if s["id"] != me["id"] or me.get("node")]
     # A current id comes before a former one: a cleared session can be resumed elsewhere.
     exact = [s for s in others if s["id"] == to] or [s for s in others if to in _ids(s)]
     if exact:
         return exact[0]
     named = [s for s in others if s["tool"] == to]
     if to in ("claude", "codex"):
-        here = [s for s in named if s["project"] == me["project"]]
+        projects = me.get("projects") or {me["project"]}
+        here = [s for s in named if s["project"] and s["project"] in projects]
         if to == "codex":
-            # Sessions known to be open come first, then the ones used recently.
-            here = ([s for s in here if s.get("open")]
+            # Sessions known to be open come first, then the ones used recently. A session that
+            # waits for an approval may be a closed one working unseen, so one used a moment ago
+            # comes before it: Codex does not report sessions outside its service, such as those
+            # started with `-c`.
+            here = ([s for s in here if s.get("open") and not s.get("blocked")]
+                    or [s for s in here if not s.get("open")
+                        and time.time() - s["updated"] < CODEX_JUST_USED]
+                    or [s for s in here if s.get("open")]
                     or [s for s in here
                         if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600] or here)
         if len(here) == 1:
             return here[0]
         if here:
-            raise MsgError("several %s sessions match in this project. Send to one id:\n%s"
-                           % (to, _listing(here)))
+            closed = (" None of them is open now."
+                      if to == "codex" and not any(s.get("open") for s in here) else "")
+            raise MsgError("several %s sessions match in this project.%s Send to one id:\n%s"
+                           % (to, closed, _listing(here)))
         if named:
             raise MsgError("no %s session in this project. To reach another project, send to "
                            "its id:\n%s" % (to, _listing(named[:10])))
@@ -551,6 +599,10 @@ def prune(now=None):
 
 def _who(s):
     text = "%s session %s" % (s["tool"], s["id"]) if s["tool"] != "cli" else "a terminal command"
+    if s.get("host"):
+        text += " on %s" % s["host"]
+    elif s.get("node"):
+        text += " on %s" % (_host_of_node(s["node"]) or "another machine")
     if s.get("project"):
         text += " (project %s)" % project_name(s["project"])
     return text
@@ -716,6 +768,8 @@ def _check_limits(me, target, hop):
 
 def _brief(s):
     brief = {k: s.get(k, "") for k in ("id", "tool", "project")}
+    if s.get("node"):
+        brief["node"] = s["node"]
     if s.get("one_way") or s["tool"] == "cli":
         brief["one_way"] = True
     return brief
@@ -742,6 +796,14 @@ def send(to, text, me=None, reply_to=None, rows=None):
         if original["from"].get("one_way"):
             raise MsgError("that message came from a one-time command, which cannot be answered")
         to, hop = original["from"]["id"], original.get("hop", 0) + 1
+        if original["from"].get("node"):
+            host = _host_of_node(original["from"]["node"])
+            if not host:
+                raise MsgError("this message came from another machine that is not linked here. "
+                               "Your user can run: agent-msg link <its SSH name>")
+            to += "@" + host
+    if "@" in to:
+        return _send_remote(to, text, me, hop, reply_to)
     target = resolve(to, me, rows)
     msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": hop, "reply_to": reply_to or ""}
@@ -750,6 +812,220 @@ def send(to, text, me=None, reply_to=None, rows=None):
         status = deliver(msg)
     prune()
     return dict(msg, status=status), target
+
+
+# ---------- another machine, over SSH ----------
+#
+# There is no server and no open port of our own: whoever can log in with SSH can deliver.
+# SSH decides which machines are trusted, and an unknown host key is never accepted here.
+
+def _node():
+    """A random id for this machine. Messages carry it instead of a host name."""
+    path = os.path.join(_dir(), "node.json")
+    with _lock("node"):
+        data = _read(path)
+        if not data:
+            data = {"id": secrets.token_hex(8)}
+            _write(path, data)
+    return data["id"]
+
+
+def _hosts():
+    return _read(os.path.join(_dir(), "hosts.json")) or {}
+
+
+def _host_of_node(node):
+    for name, host in _hosts().items():
+        if host.get("node") == node:
+            return name
+    return ""
+
+
+def install_command():
+    """Keep a copy at a fixed place, so that SSH and other tools can call it without knowing
+    where the plugin is. An older plugin never replaces a newer copy."""
+    target = os.path.join(os.path.dirname(home()), "bin", "agent-msg")
+    with open(os.path.abspath(__file__), "rb") as f:
+        source = f.read()
+    try:
+        with open(target, "rb") as f:
+            current = f.read()
+        found = re.search(rb"^VERSION = (\d+)", current, re.M)
+        if current == source or (found and int(found.group(1)) > VERSION):
+            return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    tmp = "%s.%s.tmp" % (target, secrets.token_hex(4))
+    with open(tmp, "wb") as f:
+        f.write(source)
+    os.chmod(tmp, 0o700)
+    os.replace(tmp, target)
+
+
+class Unreachable(MsgError):
+    """The other machine was certainly not reached, so nothing was delivered."""
+
+
+def _ssh(target, operation, request):
+    """Run one operation of this script on another machine: JSON in, JSON out."""
+    if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
+        raise MsgError("not an SSH name: %r" % target)
+    try:
+        r = subprocess.run(
+            ["ssh", "-T", *(a for o in SSH_OPTIONS for a in ("-o", o)), "--", target,
+             '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation],
+            input=json.dumps(request), capture_output=True, text=True, timeout=SSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise MsgError("%s did not answer in %d s" % (target, SSH_TIMEOUT))
+    except OSError as e:
+        raise Unreachable("could not run ssh: %s" % e)
+    for line in r.stdout.splitlines():      # a login script may print other lines
+        if line.startswith('{"agent-msg":'):
+            answer = json.loads(line)["agent-msg"]
+            if "error" in answer:
+                kind = MsgError if answer.get("uncertain") else Unreachable
+                raise kind("%s: %s" % (target, answer["error"]))
+            return answer
+    error = r.stderr.strip()
+    if "Host key verification failed" in error:
+        raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
+                          "terminal, check the key it shows, and try again." % (target, target))
+    if "Permission denied" in error:
+        raise Unreachable("%s refused the login. SSH has to work without a password: add this "
+                          "machine's public key there (ssh-copy-id %s)." % (target, target))
+    if r.returncode in (126, 127):
+        raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
+                          "there and start one Claude or Codex session." % target)
+    if re.search(r"could not resolve|connect to host", error, re.I):
+        raise Unreachable("cannot connect to %s: %s" % (target, error.splitlines()[-1][:200]))
+    raise MsgError("%s gave no answer: %s" % (target, error[-300:] or "exit code %d"
+                                              % r.returncode))
+
+
+def link(target, name=None):
+    """Check the connection to another machine and remember it. Returns (name, linked back?)."""
+    name = (name or target.split("@")[-1].split(".")[0]).lower()
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,40}$", name):
+        raise MsgError("choose a short name: agent-msg link %s --name mini" % target)
+    answer = _ssh(target, "hello", {"node": _node()})
+    if answer["node"] == _node():
+        raise MsgError("%s is this machine" % target)
+    with _lock("hosts"):
+        hosts = {n: h for n, h in _hosts().items() if h.get("node") != answer["node"]}
+        hosts[name] = {"ssh": target, "node": answer["node"]}
+        _write(os.path.join(_dir(), "hosts.json"), hosts)
+    return name, bool(answer.get("linked"))
+
+
+def _host(name):
+    host = _hosts().get(name.lower())
+    if not host:
+        raise MsgError("no machine called %s. Linked: %s. Your user can add one: agent-msg link "
+                       "<SSH name>" % (name, ", ".join(sorted(_hosts())) or "none"))
+    return host
+
+
+def _send_remote(to, text, me, hop, reply_to):
+    spec, _, name = to.rpartition("@")
+    host = _host(name)
+    # Until the other machine answers, the recipient is only known as what was asked for.
+    target = {"id": "%s@%s" % (spec, name.lower()), "tool": spec, "project": "",
+              "host": name.lower()}
+    msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": target, "text": text,
+           "ts": time.time(), "hop": hop, "reply_to": reply_to or "", "status": "sending",
+           "origin": project_origin(me.get("cwd")), "remote": host["ssh"],
+           "remote_node": host["node"], "spec": spec}
+    with _lock("send-" + _safe_id(me["id"])):
+        _check_limits(me, target, hop)
+        _write(_log_path(msg["id"]), msg)
+    prune()
+    return _push(msg)
+
+
+def _push(msg, certain=True):
+    """Hand a message to its machine. Safe to repeat: that machine delivers an id only once.
+    `certain` is False when an earlier attempt may have arrived; then a later one that cannot
+    connect does not prove that nothing was sent."""
+    request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
+               "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
+               "origin": msg["origin"], "node": msg["remote_node"]}
+    try:
+        try:
+            answer = _ssh(msg["remote"], "deliver", request)
+        except Unreachable:
+            raise
+        except MsgError:                    # it may have arrived: ask again with the same id
+            certain = False
+            answer = _ssh(msg["remote"], "deliver", request)
+    except MsgError as e:
+        certain = certain and isinstance(e, Unreachable)
+        _set_status(msg["id"], "failed" if certain else "unknown")
+        raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
+                       % (e, "Nothing was sent." if certain else
+                          "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
+    target = dict(answer["to"], host=msg["to"]["host"])
+    # `to.id` stays as it was: the hourly limit counts messages by it.
+    _set_status(msg["id"], answer["status"], delivered_to=target)
+    return dict(msg, status=answer["status"]), target
+
+
+def retry(mid):
+    _require_enabled()
+    msg = _read(_log_path(mid))
+    if not msg or not msg.get("remote"):
+        raise MsgError("no message to another machine with id %s" % mid)
+    if msg["status"] not in ("failed", "unknown", "sending"):
+        raise MsgError("message %s was already delivered [%s]" % (mid, msg["status"]))
+    if time.time() - msg["ts"] > RETRY_DAYS * 86400:
+        raise MsgError("message %s is too old to repeat safely. Send a new one." % mid)
+    certain = msg["status"] == "failed"
+    _set_status(mid, "sending")          # so a retry that is interrupted counts as uncertain
+    return _push(msg, certain=certain)
+
+
+def _remote_operation(operation, request):
+    """The receiving side of `_ssh`."""
+    if operation == "hello":
+        return {"node": _node(), "linked": bool(_host_of_node(request.get("node")))}
+    _require_enabled()
+    rows = sessions()
+    if operation == "peers":
+        return {"peers": [dict(_brief(s), project=project_name(s["project"]) if s["project"]
+                               else "", updated=s.get("updated", 0), open=bool(s.get("open")),
+                               blocked=bool(s.get("blocked")), title=s.get("title", ""))
+                          for s in rows[:25]]}
+    if operation != "deliver":
+        raise MsgError("unknown operation; update the plugin on this machine")
+    if request.get("node") != _node():      # the SSH name was given to another machine
+        raise MsgError("this is a different machine than the one that was linked. Your user can "
+                       "link it again: agent-msg link <SSH name>")
+    prune()
+    known = _read(_log_path(request["id"]))
+    if known:                                # a repeat: report it, choose nobody again
+        return {"to": _brief(known["to"]), "status": deliver(known)}
+    text = str(request.get("text") or "")
+    if not text or len(text) > MAX_TEXT:
+        raise MsgError("the message is empty or too long")
+    sender = request["from"]
+    me = {"id": _safe_id(sender["id"]), "tool": str(sender["tool"]), "node": str(sender["node"]),
+          "project": "", "one_way": sender.get("one_way", False)}
+    origin = request.get("origin")
+    if origin:
+        # One machine can have several clones of the repository.
+        me["projects"] = {s["project"] for s in rows
+                          if s.get("cwd") and project_origin(s["cwd"]) == origin}
+    target = resolve(str(request["spec"]), me, rows)
+    msg = {"id": _safe_id(request["id"]), "from": _brief(me), "to": _brief(target), "text": text,
+           "ts": time.time(), "hop": int(request.get("hop") or 0),
+           "reply_to": str(request.get("reply_to") or "")}
+    _check_limits(me, target, msg["hop"])
+    return {"to": dict(_brief(target), open=bool(target.get("open")),
+                       blocked=bool(target.get("blocked"))), "status": deliver(msg)}
+
+
+def remote_peers(name):
+    return _ssh(_host(name)["ssh"], "peers", {})["peers"]
 
 
 def inbox(session, limit=20):
@@ -787,7 +1063,8 @@ TOOLS = [
      "later by itself, so do not wait or poll for it.",
      "inputSchema": {"type": "object", "required": ["to", "text"], "properties": {
          "to": {"type": "string", "description": "`codex` or `claude` for the session in this "
-                "project, a mailbox name, or a session id from `peers`."},
+                "project, a mailbox name, or a session id from `peers`. Add `@machine` for a "
+                "session on another linked machine, for example `codex@mini`."},
          "text": _TEXT}}},
     {"name": "reply",
      "description": "Answer a message from another agent by its id. Reply when it asked for "
@@ -797,7 +1074,8 @@ TOOLS = [
          "id": {"type": "string", "description": "Id shown in the received message."},
          "text": _TEXT}}},
     {"name": "peers", "description": "List agent sessions that can receive a message.",
-     "inputSchema": {"type": "object", "properties": {}}},
+     "inputSchema": {"type": "object", "properties": {
+         "machine": {"type": "string", "description": "A linked machine; empty for this one."}}}},
     {"name": "inbox", "description": "Show recent messages sent to this session. New messages "
      "arrive by themselves; use this only to look at one again.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -815,7 +1093,14 @@ def _peers_text(rows, me):
     text = "this session: %s\nsame project:\n%s" % (_who(me), _listing(here) or "  none")
     if rest:
         text += "\nelsewhere (send by id or name):\n" + _listing(rest[:15])
+    if _hosts():
+        text += "\nlinked machines: " + ", ".join(sorted(_hosts()))
     return text
+
+
+def _remote_peers_text(name):
+    rows = remote_peers(name)
+    return "on %s (send to <id>@%s):\n%s" % (name, name, _listing(rows) or "  none")
 
 
 def _sent_text(msg, target):
@@ -823,6 +1108,12 @@ def _sent_text(msg, target):
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
+    elif target.get("blocked"):
+        text += ("\nThat Codex session waits for an approval and reads the message after it. If no "
+                 "window shows the question, your user can open it: codex resume %s" % target["id"])
+    elif target["tool"] == "codex" and not target.get("open"):
+        text += ("\nThis Codex session does not seem to be open. It works on the message in the "
+                 "background, and your user sees that only after resuming it. Tell them.")
     return text
 
 
@@ -836,7 +1127,8 @@ def _call_tool(name, args, thread):
         return _sent_text(*send(None, args.get("text"), me=me, rows=rows,
                                 reply_to=str(args.get("id", ""))))
     if name == "peers":
-        return _peers_text(rows, me)
+        machine = str(args.get("machine") or "")
+        return _remote_peers_text(machine) if machine else _peers_text(rows, me)
     if name == "inbox":
         return "\n\n".join(render(m) for m in inbox(me)) or "no messages"
     raise MsgError("unknown tool: %s" % name)
@@ -867,6 +1159,8 @@ def _handle(request):
 
 def serve(stdin=None, stdout=None):
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    with contextlib.suppress(OSError):
+        install_command()
     for line in stdin:
         try:
             request = json.loads(line)
@@ -887,13 +1181,49 @@ def serve(stdin=None, stdout=None):
 
 # ---------- command line ----------
 
-def cmd_peers(_args):
+def cmd_peers(args):
+    if args.machine:
+        print(_remote_peers_text(args.machine))
+        return
     rows = sessions()
     print(_peers_text(rows, whoami(rows)))
 
 
+def cmd_link(args):
+    name, linked = link(args.target, args.name)
+    print("linked %s. Send with: agent-msg send codex@%s \"...\"" % (name, name))
+    if not linked:
+        print("Answers from there need the way back: on %s, run agent-msg link <this machine's "
+              "SSH name>." % name)
+
+
+def cmd_unlink(args):
+    _host(args.name)
+    with _lock("hosts"):
+        hosts = _hosts()
+        hosts.pop(args.name.lower(), None)
+        _write(os.path.join(_dir(), "hosts.json"), hosts)
+    print("unlinked " + args.name)
+
+
+def cmd_remote(args):
+    try:
+        request = json.load(sys.stdin)
+        answer = _remote_operation(args.operation, request)
+    except MsgError as e:
+        answer = {"error": str(e)}
+    except OSError as e:                 # such as a full disk, maybe after the delivery
+        answer = {"error": str(e), "uncertain": True}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        answer = {"error": "the request could not be read; update the plugin on both machines"}
+    print(json.dumps({"agent-msg": answer}))
+
+
 def cmd_send(args):
-    print(_sent_text(*send(args.to, " ".join(args.text))))
+    me = _named(args.sender)
+    if me:                           # a named tool works in the folder it calls this from
+        me = dict(me, cwd=os.getcwd(), project=project_key(os.getcwd()))
+    print(_sent_text(*send(args.to, " ".join(args.text), me=me)))
 
 
 def cmd_reply(args):
@@ -941,17 +1271,32 @@ def build_parser():
     p = argparse.ArgumentParser(prog="agent-msg",
                                 description="Messages between running Claude and Codex sessions.")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("peers", help="list sessions that can receive a message").set_defaults(
-        func=cmd_peers)
+    s = sub.add_parser("peers", help="list sessions that can receive a message")
+    s.add_argument("machine", nargs="?", help="a linked machine")
+    s.set_defaults(func=cmd_peers)
     s = sub.add_parser("send", help="send to codex, claude, a joined name or a session id")
     s.add_argument("to")
     s.add_argument("text", nargs="+")
+    s.add_argument("--as", dest="sender", help="send from a joined mailbox, so it can be answered")
     s.set_defaults(func=cmd_send)
     s = sub.add_parser("reply", help="answer a message by its id")
     s.add_argument("id")
     s.add_argument("text", nargs="+")
     s.add_argument("--as", dest="sender", help="answer from a joined mailbox")
     s.set_defaults(func=cmd_reply)
+    s = sub.add_parser("retry", help="repeat a message that did not reach another machine")
+    s.add_argument("id")
+    s.set_defaults(func=lambda args: print(_sent_text(*retry(args.id))))
+    s = sub.add_parser("link", help="connect another of your machines over SSH")
+    s.add_argument("target", help="the name you use with ssh, such as mini or me@mini")
+    s.add_argument("--name", help="short name to use after @")
+    s.set_defaults(func=cmd_link)
+    s = sub.add_parser("unlink", help="forget a linked machine")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_unlink)
+    s = sub.add_parser("remote", help="used by the other machine over SSH")
+    s.add_argument("operation")
+    s.set_defaults(func=cmd_remote)
     s = sub.add_parser("inbox", help="show messages addressed to this session")
     s.add_argument("--as", dest="name", help="read a joined mailbox")
     s.set_defaults(func=cmd_inbox)
