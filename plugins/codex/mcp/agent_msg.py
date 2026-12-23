@@ -38,6 +38,7 @@ MAX_TEXT = 8000            # characters in one message
 MAX_HOPS = 12              # replies in one chain before a person has to step in
 MAX_PER_HOUR = 30          # messages from one session to another
 LOG_DAYS = 14              # how long delivered messages stay readable
+RETRY_DAYS = 7             # well below LOG_DAYS: the log is what stops a second delivery
 CODEX_ACTIVE_HOURS = 2     # a Codex session used this recently counts as in use
 CODEX_SEEN_DAYS = 7        # older Codex sessions are not offered
 CODEX_TIMEOUT = 30
@@ -964,6 +965,8 @@ def retry(mid):
         raise MsgError("no message to another machine with id %s" % mid)
     if msg["status"] not in ("failed", "unknown", "sending"):
         raise MsgError("message %s was already delivered [%s]" % (mid, msg["status"]))
+    if time.time() - msg["ts"] > RETRY_DAYS * 86400:
+        raise MsgError("message %s is too old to repeat safely. Send a new one." % mid)
     certain = msg["status"] == "failed"
     _set_status(mid, "sending")          # so a retry that is interrupted counts as uncertain
     return _push(msg, certain=certain)

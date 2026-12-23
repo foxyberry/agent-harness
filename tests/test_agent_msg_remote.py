@@ -9,6 +9,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -191,6 +192,19 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaisesRegex(am.MsgError, "(?s)different machine.*Nothing was sent"):
             am.send("codex@mini", "hi", me=self.me, rows=[])
         self.assertEqual(self.delivered(), "")
+
+    def test_old_message_cannot_be_retried(self):
+        """The other machine forgets ids after LOG_DAYS and would deliver it a second time."""
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        self.mode("lost")
+        with self.assertRaises(am.MsgError):
+            am.send("codex@mini", "hi", me=self.me, rows=[])
+        msg = self.log()[0]
+        am._write(am._log_path(msg["id"]), dict(msg, ts=time.time() - 8 * 86400))
+        self.mode("ok")
+        with self.assertRaisesRegex(am.MsgError, "too old"):
+            am.retry(msg["id"])
 
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)
