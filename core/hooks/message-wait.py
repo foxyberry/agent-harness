@@ -54,10 +54,11 @@ def wait(am, session, transcript, poll=None):
         except OSError:
             return None                # the session ended
         # Replaced by a newer waiter, or `/clear` gave the session a new id.
-        if (current and current != token) or not os.path.exists(record) or not am.enabled():
+        if (current and current != token) or not os.path.exists(record):
             return None
         am.settle(sid, transcript, CONFIRM_SECONDS)
-        messages = am.hand_over(sid, transcript, BATCH)
+        # After `agent-msg off` it stays and does nothing, so that `on` works for idle sessions.
+        messages = am.hand_over(sid, transcript, BATCH) if am.enabled() else []
         if messages:
             # Claude Code shows the user only "Stop hook feedback" for this, so Claude tells them.
             return "\n\n".join([am.render(m) for m in messages]
@@ -73,10 +74,13 @@ def main():
         if not wanted(data, os.environ):
             return 0
         import agent_msg as am
-        if not am.enabled():
+        if am.disabled_by_environment():
             return 0
         cwd = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
-        session = am.register_claude(data["session_id"], cwd, int(os.environ["CLAUDE_PID"]))
+        session = am.register_claude(data["session_id"], cwd, int(os.environ["CLAUDE_PID"]),
+                                     starting=data.get("hook_event_name") == "SessionStart")
+        if not session:
+            return 0
         text = wait(am, session, data.get("transcript_path") or "")
     except Exception:
         return 0

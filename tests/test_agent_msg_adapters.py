@@ -109,11 +109,38 @@ class WakeTest(Base):
         owner.wait()
         self.assertEqual(p.wait(10), 0)
 
-    def test_waiter_ends_when_messaging_is_switched_off(self):
+    def test_switching_off_and_on_keeps_an_idle_session_reachable(self):
         p = self.hook(pid=self.owner().pid)
         self.waiting()
-        open(os.path.join(am.home(), "off"), "w").close()
-        self.assertEqual(p.wait(10), 0)
+        off = os.path.join(am.home(), "off")
+        open(off, "w").close()
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        os.unlink(off)
+        am.send("claude", "after", me=self.sender)
+        self.assertEqual(p.wait(10), 2)
+        self.assertIn("after", p.stderr.read())
+
+    def test_environment_switch_starts_no_waiter(self):
+        with mock.patch.dict(os.environ, {"HARNESS_MESSAGES": "0"}):
+            self.assertEqual(self.hook(pid=self.owner().pid).wait(5), 0)
+
+    def test_late_hook_from_before_clear_changes_nothing(self):
+        owner = self.owner()
+        am.register_claude("claude-old", str(self.project), owner.pid)
+        new = self.hook("SessionStart", session="claude-new", pid=owner.pid)
+        self.waiting("claude-new")
+        self.assertEqual(self.hook("Stop", session="claude-old", pid=owner.pid).wait(5), 0)
+        self.assertEqual([s["id"] for s in am.sessions()], ["claude-new"])
+        self.assertIsNone(new.poll())
+
+    def test_going_back_to_the_old_session_works(self):
+        owner = self.owner()
+        am.register_claude("claude-old", str(self.project), owner.pid)
+        am.register_claude("claude-new", str(self.project), owner.pid)
+        self.hook("SessionStart", session="claude-old", pid=owner.pid)
+        self.waiting("claude-old")
+        self.assertEqual([s["id"] for s in am.sessions()], ["claude-old"])
 
     def test_one_shot_runs_and_subagents_do_not_wait(self):
         owner = self.owner()
@@ -202,6 +229,14 @@ class ToolTest(Base):
         msg = am._read_all(os.path.join(am.home(), "log"))[0]
         self.assertEqual(msg["from"]["id"], "codex-one")
         self.assertNotIn("one_way", msg["from"])
+
+    def test_one_shot_sender_belongs_to_its_own_project(self):
+        self.rollout("codex-exec", source="exec")
+        other = {"id": "codex-open", "tool": "codex", "cwd": str(self.root), "open": True,
+                 "title": "", "updated": time.time()}
+        with mock.patch.object(am, "codex_open", lambda: [other]):
+            me = am.whoami(am.sessions(), codex_thread="codex-exec")
+        self.assertEqual(me["cwd"], str(self.project))
 
     def test_one_shot_sender_is_not_offered_a_reply(self):
         self.rollout("codex-exec", source="exec")

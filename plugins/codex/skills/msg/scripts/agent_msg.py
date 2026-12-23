@@ -117,10 +117,12 @@ def _lock(name):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def disabled_by_environment():
+    return os.environ.get("HARNESS_MESSAGES", "1").strip().lower() in ("0", "off", "false", "no")
+
+
 def enabled():
-    if os.environ.get("HARNESS_MESSAGES", "1").strip().lower() in ("0", "off", "false", "no"):
-        return False
-    return not os.path.exists(os.path.join(home(), "off"))
+    return not (disabled_by_environment() or os.path.exists(os.path.join(home(), "off")))
 
 
 def _require_enabled():
@@ -189,10 +191,13 @@ def project_name(key):
 
 # ---------- sessions ----------
 
-def register_claude(session_id, cwd, pid):
+def register_claude(session_id, cwd, pid, starting=True):
     """Record a running interactive Claude session. `/clear` gives the same process a new id,
     so an older record of that process is replaced, its unread mail moves along, and its id
-    stays valid in `previous` for replies."""
+    stays valid in `previous` for replies.
+
+    Only the start of a session may change which id a process has. Hooks run in the background,
+    so one from before `/clear` can come late; it gets None (`starting=False`)."""
     _safe_id(session_id)
     folder, started, key = _dir("sessions"), process_start(pid), project_key(cwd)
     with _lock("sessions"):          # `_to_mailbox` holds it too, so mail cannot miss the move
@@ -200,6 +205,8 @@ def register_claude(session_id, cwd, pid):
                   "pid": pid, "pid_start": started, "updated": time.time(), "previous": []}
         same = [s for s in _read_all(folder) if s.get("tool") == "claude"
                 and s.get("pid") == pid and s.get("pid_start") == started]
+        if not starting and any(session_id in (s.get("previous") or []) for s in same):
+            return None
         for old in same:
             record["previous"] += [old["id"]] + old.get("previous", [])
         record["previous"] = [i for i in dict.fromkeys(record["previous"]) if i != session_id]
@@ -392,12 +399,12 @@ def codex_sessions(days=CODEX_SEEN_DAYS, thread=None):
             if not thread and meta.get("source") not in ("cli", "vscode"):
                 continue
             sid = meta.get("id")
-            if not isinstance(sid, str) or not _ID.match(sid):
+            if not isinstance(sid, str) or not _ID.match(sid) or (thread and sid != thread):
                 continue
             if sid not in found or found[sid]["updated"] < mtime:
                 found[sid] = {"id": sid, "tool": "codex", "cwd": meta.get("cwd") or "",
                               "updated": mtime}
-    for s in codex_open():
+    for s in ([] if thread else codex_open()):
         s["updated"] = max(s["updated"], found.get(s["id"], s)["updated"])
         found[s["id"]] = s
     titles, keys, rows = _codex_titles(), {}, []
