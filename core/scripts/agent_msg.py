@@ -1021,6 +1021,7 @@ def _remote_operation(operation, request):
            "reply_to": str(request.get("reply_to") or "")}
     _check_limits(me, target, msg["hop"])
     return {"to": dict(_brief(target), open=bool(target.get("open")),
+                       updated=target.get("updated", 0),
                        blocked=bool(target.get("blocked"))), "status": deliver(msg)}
 
 
@@ -1059,7 +1060,8 @@ TOOLS = [
     {"name": "send",
      "description": "Send a message to another running agent session (Claude Code, Codex, or a "
      "named mailbox) and wake it if it is idle. Use it when the user asks to tell, ask or hand "
-     "something to the other agent. Returns once the message is on its way; an answer arrives "
+     "something to the other agent. Prefer it over starting `claude -p` or `codex exec`: the "
+     "running session knows its work, and a new process has none of that. Returns once the message is on its way; an answer arrives "
      "later by itself, so do not wait or poll for it.",
      "inputSchema": {"type": "object", "required": ["to", "text"], "properties": {
          "to": {"type": "string", "description": "`codex` or `claude` for the session in this "
@@ -1111,7 +1113,8 @@ def _sent_text(msg, target):
     elif target.get("blocked"):
         text += ("\nThat Codex session waits for an approval and reads the message after it. If no "
                  "window shows the question, your user can open it: codex resume %s" % target["id"])
-    elif target["tool"] == "codex" and not target.get("open"):
+    elif (target["tool"] == "codex" and not target.get("open")
+          and time.time() - target.get("updated", 0) > CODEX_JUST_USED):
         text += ("\nThis Codex session does not seem to be open. It works on the message in the "
                  "background, and your user sees that only after resuming it. Tell them.")
     return text
@@ -1140,7 +1143,10 @@ def _handle(request):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-msg", "version": "1"}}
+                "serverInfo": {"name": "agent-msg", "version": "1"},
+                "instructions": "Messages between running Claude Code and Codex sessions. When "
+                "the user wants to ask or tell the other agent something, use `send`. Do not "
+                "start `claude -p` or `codex exec` for that."}
     if method == "ping":
         return {}
     if method == "tools/list":

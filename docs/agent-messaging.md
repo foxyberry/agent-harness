@@ -57,7 +57,8 @@ answers can come back.
 
 The two folders are recognized as one project by the address of their git remote `origin`. If a
 project has none, name the session instead: take its id from `agent-msg peers mini` and send to
-`<id>@mini`.
+`<id>@mini`. A port in the address is ignored, so two Git servers on one host name that both have
+a repository of the same owner and name count as one project.
 
 If the machine is new to SSH, run `ssh mini` once yourself and check the key it shows. The harness
 never accepts an unknown key for you. If a message did not get through, the error shows its id:

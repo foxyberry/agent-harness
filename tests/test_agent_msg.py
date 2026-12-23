@@ -262,9 +262,10 @@ class RecipientTest(Base):
         self.assertIn("waits for an approval", am.describe(am.sessions()[0]))
 
     def test_sender_hears_when_the_codex_session_is_not_open(self):
-        self.codex("codex-a", self.a)
+        self.codex("codex-a", self.a, age=3600)
         msg, target = am.send("codex", "hi", me=self.me(self.a))
         self.assertIn("does not seem to be open", am._sent_text(msg, target))
+        self.assertNotIn("does not seem", am._sent_text(msg, dict(target, updated=time.time())))
         self.assertNotIn("does not seem", am._sent_text(msg, dict(target, open=True)))
 
     def test_title_stays_on_one_line(self):
