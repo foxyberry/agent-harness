@@ -3,6 +3,8 @@
 A fake `ssh` runs the command locally with another home folder and message store, so both sides
 of the real protocol run. Its behaviour (unknown host key, lost answer, ...) is set per test.
 """
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -218,6 +220,24 @@ class RemoteTest(unittest.TestCase):
             os.utime(paths[-1], (old, old))
         am.send("codex@mini", "hi", me=self.me, rows=[])
         self.assertEqual([os.path.exists(p) for p in paths], [False, False])
+
+    def test_write_error_there_is_uncertain(self):
+        am.link("mini")
+        out = io.StringIO()
+        with mock.patch.object(am, "_remote_operation", side_effect=OSError("disk full")), \
+                mock.patch("sys.stdin", io.StringIO("{}")), contextlib.redirect_stdout(out):
+            am.main(["remote", "deliver"])
+        reply = subprocess.CompletedProcess([], 0, out.getvalue(), "")
+        me = dict(self.me, cwd="")
+        with mock.patch.object(am.subprocess, "run", return_value=reply):
+            with self.assertRaisesRegex(am.MsgError, "(?s)disk full.*may have arrived"):
+                am.send("codex@mini", "hi", me=me, rows=[])
+
+    def test_session_waiting_for_an_approval_is_listed_as_such(self):
+        row = {"id": "codex-x", "tool": "codex", "project": "", "open": True, "blocked": True}
+        with mock.patch.object(am, "sessions", lambda: [row]):
+            peers = am._remote_operation("peers", {})["peers"]
+        self.assertIn("waits for an approval", am.describe(peers[0]))
 
     def test_two_clones_there_are_listed_not_guessed(self):
         self.codex(self.there, "codex-one", self.b)

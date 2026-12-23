@@ -884,7 +884,8 @@ def _ssh(target, operation, request):
         if line.startswith('{"agent-msg":'):
             answer = json.loads(line)["agent-msg"]
             if "error" in answer:
-                raise Unreachable("%s: %s" % (target, answer["error"]))
+                kind = MsgError if answer.get("uncertain") else Unreachable
+                raise kind("%s: %s" % (target, answer["error"]))
             return answer
     error = r.stderr.strip()
     if "Host key verification failed" in error:
@@ -992,7 +993,8 @@ def _remote_operation(operation, request):
     if operation == "peers":
         return {"peers": [dict(_brief(s), project=project_name(s["project"]) if s["project"]
                                else "", updated=s.get("updated", 0), open=bool(s.get("open")),
-                               title=s.get("title", "")) for s in rows[:25]]}
+                               blocked=bool(s.get("blocked")), title=s.get("title", ""))
+                          for s in rows[:25]]}
     if operation != "deliver":
         raise MsgError("unknown operation; update the plugin on this machine")
     if request.get("node") != _node():      # the SSH name was given to another machine
@@ -1208,8 +1210,10 @@ def cmd_remote(args):
     try:
         request = json.load(sys.stdin)
         answer = _remote_operation(args.operation, request)
-    except (MsgError, OSError) as e:
+    except MsgError as e:
         answer = {"error": str(e)}
+    except OSError as e:                 # such as a full disk, maybe after the delivery
+        answer = {"error": str(e), "uncertain": True}
     except (ValueError, KeyError, TypeError, AttributeError):
         answer = {"error": "the request could not be read; update the plugin on both machines"}
     print(json.dumps({"agent-msg": answer}))
