@@ -111,6 +111,12 @@ class RecipientTest(Base):
         self.codex("codex-old", self.a, age=5 * 3600)
         self.assertEqual(am.send("codex", "hi", me=self.me(self.a))[1]["id"], "codex-now")
 
+    def test_several_older_codex_sessions_are_listed_too(self):
+        self.codex("codex-one", self.a, age=5 * 3600)
+        self.codex("codex-two", self.a, age=9 * 3600)
+        with self.assertRaisesRegex(am.MsgError, "(?s)codex-one.*codex-two"):
+            am.send("codex", "hi", me=self.me(self.a))
+
     def test_sender_never_messages_itself(self):
         self.codex("codex-me", self.a)
         with self.assertRaisesRegex(am.MsgError, "no codex session"):
@@ -173,6 +179,24 @@ class DeliveryTest(Base):
         self.assertEqual(am.deliver(msg), "queued")
         self.assertEqual(len(self.codex_calls()), 2)      # the failure and one success
 
+    def test_uncertain_delivery_is_never_repeated(self):
+        self.codex("codex-a", self.a)
+        (self.bin / "codex").write_text("#!/bin/sh\necho '[]' >> %s\nexec sleep 20\n" % self.calls)
+        with mock.patch.object(am, "CODEX_TIMEOUT", 2):
+            msg, _ = am.send("codex", "hi", me=self.me(self.a))
+        self.assertEqual(msg["status"], "unknown")
+        self.assertEqual(am.deliver(msg), "unknown")
+        self.assertEqual(len(self.codex_calls()), 1)
+
+    def test_crash_while_sending_is_treated_as_uncertain(self):
+        self.codex("codex-a", self.a)
+        with mock.patch.object(am, "_to_codex", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                am.send("codex", "hi", me=self.me(self.a))
+        msg = am._read_all(os.path.join(am.home(), "log"))[0]
+        self.assertEqual(am.deliver(msg), "unknown")
+        self.assertEqual(self.codex_calls(), [])
+
     def test_failed_resume_is_reported(self):
         self.codex("codex-a", self.a)
         self.fake_codex(0, "warning: failed to resume thread\n")
@@ -202,6 +226,27 @@ class DeliveryTest(Base):
         self.assertEqual([s["id"] for s in am.sessions()], ["claude-b"])
         self.assertTrue(os.path.exists(
             os.path.join(am.home(), "mail", "claude-b", msg["id"] + ".json")))
+
+    def test_mail_sent_to_an_id_that_was_just_cleared(self):
+        first = self.claude("claude-a", self.a)
+        rows = am.sessions()                                  # the sender looked before /clear
+        self.claude("claude-b", self.a, pid=first["pid"])
+        msg, _ = am.send("claude", "hi", me=self.me(self.a), rows=rows)
+        self.assertTrue(os.path.exists(
+            os.path.join(am.home(), "mail", "claude-b", msg["id"] + ".json")))
+
+    def test_mailbox_gives_out_every_message_once(self):
+        box = am.join("openclaw")
+        with mock.patch.object(am, "MAX_PER_HOUR", 100):
+            for i in range(25):
+                am.send("openclaw", "n%d" % i, me=self.me(self.a))
+        got, threads = [], []
+        for _ in range(4):
+            threads.append(threading.Thread(target=lambda: got.extend(am.take(box, limit=10))))
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        got += am.take(box, limit=50)
+        self.assertEqual(sorted(m["text"] for m in got), sorted("n%d" % i for i in range(25)))
 
     def test_ids_cannot_leave_the_store(self):
         for bad in ("../x", "a/b", "", ".hidden", None):

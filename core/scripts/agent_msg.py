@@ -186,24 +186,24 @@ def register_claude(session_id, cwd, pid):
     so an older record of that process is replaced, its unread mail moves along, and its id
     stays valid in `previous` for replies."""
     _safe_id(session_id)
-    folder = _dir("sessions")
-    started = process_start(pid)
-    record = {"id": session_id, "tool": "claude", "cwd": cwd, "project": project_key(cwd),
-              "pid": pid, "pid_start": started, "updated": time.time(), "previous": []}
-    same = [s for s in _read_all(folder) if s.get("tool") == "claude"
-            and s.get("pid") == pid and s.get("pid_start") == started]
-    for old in same:
-        record["previous"] += [old["id"]] + old.get("previous", [])
-    record["previous"] = [i for i in dict.fromkeys(record["previous"]) if i != session_id]
-    _write(os.path.join(folder, session_id + ".json"), record)
-    for old in same:
-        if old["id"] != session_id:
-            source, target = _dir("mail", _safe_id(old["id"])), _dir("mail", session_id)
-            for name in os.listdir(source):
+    folder, started, key = _dir("sessions"), process_start(pid), project_key(cwd)
+    with _lock("sessions"):          # `_to_mailbox` holds it too, so mail cannot miss the move
+        record = {"id": session_id, "tool": "claude", "cwd": cwd, "project": key,
+                  "pid": pid, "pid_start": started, "updated": time.time(), "previous": []}
+        same = [s for s in _read_all(folder) if s.get("tool") == "claude"
+                and s.get("pid") == pid and s.get("pid_start") == started]
+        for old in same:
+            record["previous"] += [old["id"]] + old.get("previous", [])
+        record["previous"] = [i for i in dict.fromkeys(record["previous"]) if i != session_id]
+        _write(os.path.join(folder, session_id + ".json"), record)
+        for old in same:
+            if old["id"] != session_id:
+                source, target = _dir("mail", _safe_id(old["id"])), _dir("mail", session_id)
+                for name in os.listdir(source):
+                    with contextlib.suppress(OSError):
+                        os.replace(os.path.join(source, name), os.path.join(target, name))
                 with contextlib.suppress(OSError):
-                    os.replace(os.path.join(source, name), os.path.join(target, name))
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(folder, old["id"] + ".json"))
+                    os.unlink(os.path.join(folder, old["id"] + ".json"))
     return record
 
 
@@ -331,16 +331,14 @@ def resolve(to, me, rows):
     named = [s for s in others if s["tool"] == to]
     if to in ("claude", "codex"):
         here = [s for s in named if s["project"] == me["project"]]
-        if to == "codex" and len(here) > 1:
-            # Closed Codex sessions stay in the logs. Prefer the ones in use; when none is,
-            # the last one used is the one a person would mean.
-            recent = [s for s in here
-                      if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600]
-            here = recent or here[:1]
+        if to == "codex":
+            # Closed Codex sessions stay in the logs, so the ones in use come first.
+            here = [s for s in here
+                    if time.time() - s["updated"] < CODEX_ACTIVE_HOURS * 3600] or here
         if len(here) == 1:
             return here[0]
         if here:
-            raise MsgError("several %s sessions are open in this project. Send to one id:\n%s"
+            raise MsgError("several %s sessions match in this project. Send to one id:\n%s"
                            % (to, _listing(here)))
         if named:
             raise MsgError("no %s session in this project. To reach another project, send to "
@@ -430,8 +428,7 @@ def _to_codex(msg):
                            capture_output=True, text=True, timeout=CODEX_TIMEOUT,
                            stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        raise MsgError("codex queue did not answer in %d s; it may or may not have arrived"
-                       % CODEX_TIMEOUT)
+        return "unknown"
     except OSError as e:
         raise MsgError("could not run codex: %s" % e)
     if r.returncode:
@@ -441,22 +438,38 @@ def _to_codex(msg):
     return "queued" + (" (not started: %s)" % warning[0].strip()[:200] if warning else "")
 
 
+def _to_mailbox(msg):
+    """Put a message where its recipient looks now, even if `/clear` changed the id meanwhile."""
+    sid = msg["to"]["id"]
+    with _lock("sessions"):
+        for s in _read_all(_dir("sessions")):
+            if sid in _ids(s):
+                _write(os.path.join(_dir("mail", _safe_id(s["id"])), msg["id"] + ".json"), msg)
+                return "waiting"
+    raise MsgError("that session has ended")
+
+
 def deliver(msg):
-    """Deliver once per message id. Returns the status; a repeat returns the earlier one."""
+    """Deliver once per message id. Returns the status; a repeat returns the earlier one.
+
+    Only a delivery that certainly failed may be repeated. After a timeout or a crash the
+    message may have arrived, so it stays `unknown` and is not sent again."""
     mid = _safe_id(msg["id"])
     _safe_id(msg["to"]["id"])
     with _lock("msg-" + mid):
         known = _read(_log_path(mid))
         if known and known.get("status") != "failed":
-            return known["status"]
-        msg = dict(msg, status="failed", received=time.time())
-        _write(_log_path(mid), msg)      # recorded first, so a crash leaves a trace
-        if msg["to"]["tool"] == "codex":
-            status = _to_codex(msg)
-        else:
-            _write(os.path.join(_dir("mail", msg["to"]["id"]), mid + ".json"), msg)
-            status = "waiting"
-        _set_status(mid, status)
+            return "unknown" if known["status"] == "sending" else known["status"]
+        msg = dict(msg, status="sending", received=time.time())
+        _write(_log_path(mid), msg)
+        try:
+            status = (_to_codex if msg["to"]["tool"] == "codex" else _to_mailbox)(msg)
+        except MsgError:
+            _set_status(mid, "failed")
+            raise
+        # A fast reader may already have taken it out of the mailbox.
+        if _read(_log_path(mid)).get("status") == "sending":
+            _set_status(mid, status)
         return status
 
 
@@ -508,23 +521,31 @@ def send(to, text, me=None, reply_to=None, rows=None):
     return dict(msg, status=status), target
 
 
-def inbox(session, take=False, limit=20):
-    """Messages addressed to a session, oldest first. `take` marks waiting ones as read."""
+def inbox(session, limit=20):
+    """Recent messages addressed to a session, oldest first. Changes nothing."""
     rows = [m for m in _read_all(_dir("log")) if m.get("to", {}).get("id") in _ids(session)]
-    rows = sorted(rows, key=lambda m: m.get("ts", 0))[-limit:]
-    if take:
-        folder = _dir("mail", _safe_id(session["id"]))
-        for m in rows:
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(folder, m["id"] + ".json"))
-                _set_status(m["id"], "read")
-    return rows
+    return sorted(rows, key=lambda m: m.get("ts", 0))[-limit:]
+
+
+def take(session, limit=20):
+    """Take waiting messages out of a mailbox, oldest first. Each goes to one reader only."""
+    folder = _dir("mail", _safe_id(session["id"]))
+    # Removing the file does not decide who gets it: on macOS two processes can both succeed
+    # in unlinking one file.
+    with _lock("sessions"):
+        taken = sorted(_read_all(folder), key=lambda m: m.get("ts", 0))[:limit]
+        for m in taken:
+            os.unlink(os.path.join(folder, _safe_id(m["id"]) + ".json"))
+            _set_status(m["id"], "read")
+    return taken
 
 
 # ---------- command line ----------
 
 def _print_sent(msg, target):
     print("sent %s to %s [%s]" % (msg["id"], _who(target), msg["status"]))
+    if msg["status"] == "unknown":
+        print("It may have arrived. Check with the recipient before sending it again.")
 
 
 def cmd_peers(_args):
@@ -557,10 +578,7 @@ def _named(name):
 
 
 def cmd_inbox(args):
-    me = _named(args.name) or whoami(sessions())
-    rows = inbox(me, take=bool(args.name))
-    if args.name:
-        rows = [m for m in rows if m.get("status") == "waiting"]
+    rows = take(_named(args.name)) if args.name else inbox(whoami(sessions()))
     print("\n\n".join(render(m) for m in rows) or "no messages")
 
 
