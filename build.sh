@@ -7,12 +7,13 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 # Replace {{PLACEHOLDER}} in SKILL.md with the per-adapter value (sed delimiter | — values may contain /)
-render() { # $1=src  $2=dst   (env: AGENT RULES_FILE HANDOFF DEEP_RECOVERY PATH_NOTE PERSONAL_TIER_NOTE PROJECT_DIR_ARG PROJECT_ROOT PROJECT_ROOT_NOTE TEMPLATE_CHECK)
+render() { # $1=src  $2=dst   (env: AGENT RULES_FILE HANDOFF DEEP_RECOVERY PATH_NOTE PERSONAL_TIER_NOTE PROJECT_DIR_ARG PROJECT_ROOT PROJECT_ROOT_NOTE TEMPLATE_CHECK AGENT_MSG)
   sed -e "s|{{AGENT}}|$AGENT|g" \
       -e "s|{{RULES_FILE}}|$RULES_FILE|g" \
       -e "s|{{HANDOFF}}|$HANDOFF|g" \
       -e "s|{{COMPACT}}|$COMPACT|g" \
       -e "s|{{TEMPLATE_CHECK}}|$TEMPLATE_CHECK|g" \
+      -e "s|{{AGENT_MSG}}|$AGENT_MSG|g" \
       -e "s|{{DEEP_RECOVERY}}|$DEEP_RECOVERY|g" \
       -e "s|{{PATH_NOTE}}|$PATH_NOTE|g" \
       -e "s|{{PERSONAL_TIER_NOTE}}|$PERSONAL_TIER_NOTE|g" \
@@ -36,6 +37,13 @@ render() { # $1=src  $2=dst   (env: AGENT RULES_FILE HANDOFF DEEP_RECOVERY PATH_
 # hook is doing the blocking.
 hook_command() {  # $1 = hook script filename → shell command, escaped for a JSON string
   printf 'p=\\"${CLAUDE_PLUGIN_ROOT}/hooks/%s\\"; if [ -f \\"$p\\" ]; then python3 \\"$p\\"; fi' "$1"
+}
+
+# Background hook that wakes a Claude session when a message arrives (#177). `asyncRewake` runs
+# it beside the session and turns exit code 2 into a new turn. The timeout is one week because
+# Claude Code enforces it on such hooks and an idle session should stay reachable.
+message_wait_hook() {
+  printf '      { "hooks": [ { "type": "command", "asyncRewake": true, "timeout": 604800, "command": "%s" } ] }' "$(hook_command message-wait.py)"
 }
 
 SKILLS=$(cd core/skills && ls -d */ | sed 's#/##')
@@ -64,11 +72,13 @@ cp core/hooks/compact_transcript.py plugins/harness/bin/compact_transcript.py
 # template-check finds its reference at dirname(__file__)/template-reference — co-located too.
 cp core/scripts/template_check.py plugins/harness/bin/agent-template-check
 copy_template_reference plugins/harness/bin/template-reference
+cp core/scripts/agent_msg.py plugins/harness/bin/agent-msg
 # ⚠️ chmod comes **after** cp. chmod on a missing file stops build.sh right there.
 chmod +x plugins/harness/bin/agent-handoff plugins/harness/bin/compact_transcript.py \
-         plugins/harness/bin/agent-template-check
+         plugins/harness/bin/agent-template-check plugins/harness/bin/agent-msg
 AGENT=claude; RULES_FILE=CLAUDE.md; HANDOFF=agent-handoff; COMPACT=compact_transcript.py
 TEMPLATE_CHECK=agent-template-check
+AGENT_MSG=agent-msg
 DEEP_RECOVERY='`/fw --from claude` or `/fw-both`'   # only commands that really exist (naming a non-existent one invites manual digging — issue #95)
 PATH_NOTE=''   # Claude: bin/ is on PATH, so the cwd does not matter
 PERSONAL_TIER_NOTE=''   # Claude: auto-memory loads the personal tier by itself — no note needed
@@ -95,6 +105,7 @@ cp core/scripts/repo_identity.py plugins/harness/hooks/repo_identity.py
 # output emission. Co-located under the same convention.
 cp core/scripts/hook_io.py plugins/harness/hooks/hook_io.py
 cp core/scripts/adr_index.py plugins/harness/hooks/adr_index.py
+cp core/scripts/agent_msg.py plugins/harness/hooks/agent_msg.py   # imported by message-wait
 chmod +x plugins/harness/hooks/*.py
 {
   printf '%s\n' '{'
@@ -108,7 +119,11 @@ chmod +x plugins/harness/hooks/*.py
   printf '%s\n' '    ],'
   printf '%s\n' '    "SessionStart": ['
   printf '      { "hooks": [ { "type": "command", "command": "%s" } ] },\n' "$(hook_command project-memory-index.py)"
-  printf '      { "hooks": [ { "type": "command", "command": "%s" } ] }\n' "$(hook_command pr-merge-reflect.py)"
+  printf '      { "hooks": [ { "type": "command", "command": "%s" } ] },\n' "$(hook_command pr-merge-reflect.py)"
+  printf '%s\n' "$(message_wait_hook)"
+  printf '%s\n' '    ],'
+  printf '%s\n' '    "Stop": ['
+  printf '%s\n' "$(message_wait_hook)"
   printf '%s\n' '    ],'
   printf '%s\n' '    "UserPromptSubmit": ['
   printf '      { "hooks": [ { "type": "command", "command": "%s" } ] }\n' "$(hook_command pr-merge-reflect.py)"
@@ -116,6 +131,18 @@ chmod +x plugins/harness/hooks/*.py
   printf '%s\n' '  }'
   printf '%s\n' '}'
 } > plugins/harness/hooks/hooks.json
+
+# The same messaging functions as tools. Claude Code reads .mcp.json at the plugin root.
+cat > plugins/harness/.mcp.json <<'JSON'
+{
+  "mcpServers": {
+    "agent-msg": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/agent-msg", "mcp"]
+    }
+  }
+}
+JSON
 
 # ── Codex adapter: plugins/codex/ (skills and hooks) ──────────
 # Aligned with the canonical convention (plugins/<name>) — same location as the OpenAI
@@ -126,6 +153,7 @@ rm -rf plugins/codex/skills plugins/codex/bin
 AGENT=codex; RULES_FILE=AGENTS.md; HANDOFF='python3 scripts/handoff.py'
 COMPACT='python3 scripts/compact_transcript.py'
 TEMPLATE_CHECK='python3 scripts/template_check.py'
+AGENT_MSG='python3 scripts/agent_msg.py'
 # The old value was "the most recent session log in `~/.codex/sessions`" — that tells the
 # user to dig through the folder by hand. Manual digging has no project scoping, so it can
 # pick up a session from someone else's project (issue #95).
@@ -155,6 +183,8 @@ for s in $SKILLS; do
     # Standalone: needs only its script and the reference, not handoff.py and friends.
     cp core/scripts/template_check.py "plugins/codex/skills/$s/scripts/template_check.py"
     copy_template_reference "plugins/codex/skills/$s/scripts/template-reference"
+  elif [ "$s" = msg ]; then
+    cp core/scripts/agent_msg.py "plugins/codex/skills/$s/scripts/agent_msg.py"
   else
     # Every other skill uses handoff.py.
     cp core/scripts/handoff.py "plugins/codex/skills/$s/scripts/handoff.py"
@@ -164,6 +194,23 @@ for s in $SKILLS; do
   fi
   render "core/skills/$s/SKILL.md" "plugins/codex/skills/$s/SKILL.md"
 done
+
+# Messaging tools for Codex. They run outside the shell sandbox, which cannot reach
+# `codex queue` or the message store. No hook is needed: `codex queue` wakes a session.
+rm -rf plugins/codex/mcp
+mkdir -p plugins/codex/mcp
+cp core/scripts/agent_msg.py plugins/codex/mcp/agent_msg.py
+cat > plugins/codex/.mcp.json <<'JSON'
+{
+  "mcpServers": {
+    "agent-msg": {
+      "command": "python3",
+      "args": ["./mcp/agent_msg.py", "mcp"],
+      "cwd": "."
+    }
+  }
+}
+JSON
 
 # ── Codex hooks ────────────────────────────────────────────────
 # Verified (codex 0.145.0): the plugin manifest's "hooks" key points at hooks.json, and

@@ -17,6 +17,7 @@
   ],
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Agent Harness",
     "shortDescription": "Handoff, retrospective and workflow skills (shared by Claude and Codex)",
