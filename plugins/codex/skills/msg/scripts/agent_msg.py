@@ -1144,7 +1144,11 @@ def _allow_login(target):
             raise MsgError("not linked: your SSH settings for this machine name the key file %s, "
                            "which does not exist. Set up the login without a password yourself, "
                            "then run this again." % (files or ["(none)"])[0])
-        if os.path.exists(key + ".pub"):
+        # `ssh-keygen` would write through a link whose file is missing, to a name nobody agreed to.
+        if os.path.lexists(key):
+            raise MsgError("not linked: %s is a link to a missing file. Set up the login without a "
+                           "password yourself, then run this again." % key)
+        if os.path.lexists(key + ".pub"):
             raise MsgError("not linked: %s.pub exists without its private key %s. Set up the login "
                            "without a password yourself, then run this again." % (key, key))
         if not _agreed("\nThere is no SSH key here. Create %s without a passphrase?" % key):
@@ -1722,8 +1726,9 @@ def cmd_peers(args):
 
 
 def cmd_link(args):
-    # An agent runs this without a terminal; then nothing is asked.
-    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    # Only a person is asked. An agent has no terminal, or gave its command a made-up one.
+    agent = os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID")
+    terminal = sys.stdin.isatty() and sys.stdout.isatty() and not agent
     name, linked, holds = (connect if terminal else link)(args.target, args.name)
     print("linked %s. Send with: agent-msg send codex@%s \"...\"" % (name, name))
     if not linked and holds:

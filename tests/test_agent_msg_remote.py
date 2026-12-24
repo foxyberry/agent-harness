@@ -408,6 +408,19 @@ class RemoteTest(TwoMachines):
                 self.assertEqual(ran, [])
                 self.assertFalse((self.here / key).exists())
 
+    def test_link_writes_no_key_through_a_link_to_a_missing_file(self):
+        self.mode("denied")
+        (self.here / ".ssh").mkdir()
+        for name in ("id_ed25519", "id_ed25519.pub"):
+            path = self.here / ".ssh" / name
+            path.symlink_to("work.pub")
+            with self.subTest(name=name):
+                result, ran, _ = self.guided(["me", "y", "y"])
+                self.assertIn("not linked", result)
+                self.assertEqual(ran, [])
+                self.assertFalse((self.here / ".ssh/work.pub").exists())
+            path.unlink()
+
     def test_key_files_are_in_the_home_of_the_account(self):
         import pwd
         answer = subprocess.CompletedProcess([], 0, "user me\nhostname mini\nport 22\n"
@@ -488,6 +501,20 @@ class RemoteTest(TwoMachines):
                 contextlib.redirect_stderr(io.StringIO()) as error:
             self.assertEqual(am.main(["link", "mini"]), 1)
         self.assertIn("ssh-copy-id", error.getvalue())
+
+    def test_link_asks_a_person_but_no_agent_in_a_terminal(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        for variable, person in (("CLAUDECODE", 0), ("CODEX_THREAD_ID", 0), ("OTHER", 1)):
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CODEX_THREAD_ID")}
+            with self.subTest(variable=variable), \
+                    mock.patch.dict(os.environ, dict(env, **{variable: "1"}), clear=True), \
+                    mock.patch.object(am, "connect", return_value=("mini", True, True)) as guided, \
+                    mock.patch.object(am, "link", return_value=("mini", True, True)) as plain, \
+                    mock.patch("sys.stdin", Terminal()), mock.patch("sys.stdout", Terminal()):
+                self.assertEqual(am.main(["link", "mini"]), 0)
+                self.assertEqual((guided.call_count, plain.call_count), (person, 1 - person))
 
     def test_machine_that_is_down_sends_nothing_and_can_be_retried(self):
         self.codex(self.there, "codex-app", self.b)
