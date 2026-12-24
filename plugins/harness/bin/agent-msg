@@ -891,7 +891,11 @@ def install_command():
 
 
 class Unreachable(MsgError):
-    """The other machine was certainly not reached, so nothing was delivered."""
+    """The other machine was certainly not reached, so nothing was delivered.
+    `step` names what `connect` can do about it: "key" or "login"."""
+    def __init__(self, text, step=""):
+        super().__init__(text)
+        self.step = step
 
 
 class _Children:
@@ -977,15 +981,19 @@ def _ssh(target, operation, request, wait=0, children=None):
     error = r.stderr.strip()
     if "Host key verification failed" in error:
         raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
-                          "terminal, check the key it shows, and try again." % (target, target))
+                          "terminal, check the key it shows, and try again." % (target, target),
+                          "key")
     if "Permission denied" in error:
         raise Unreachable("%s refused the login. SSH has to work without a password: add this "
-                          "machine's public key there (ssh-copy-id %s)." % (target, target))
+                          "machine's public key there (ssh-copy-id %s)." % (target, target),
+                          "login")
     if r.returncode in (126, 127):
         raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
                           "there and start one Claude or Codex session." % target)
     if re.search(r"could not resolve|connect to host", error, re.I):
-        raise Unreachable("cannot connect to %s: %s" % (target, error.splitlines()[-1][:200]))
+        raise Unreachable("cannot connect to %s: %s\nIs SSH switched on there? On a Mac: System "
+                          "Settings > General > Sharing > Remote Login."
+                          % (target, error.splitlines()[-1][:200]))
     raise MsgError("%s gave no answer: %s" % (target, error[-300:] or "exit code %d"
                                               % r.returncode))
 
@@ -1004,6 +1012,80 @@ def link(target, name=None):
         hosts[name] = {"ssh": target, "node": answer["node"]}
         _write(os.path.join(_dir(), "hosts.json"), hosts)
     return name, bool(answer.get("linked")), bool(answer.get("holds"))
+
+
+def _ask(question, default=""):
+    try:
+        return input("%s%s: " % (question, " [%s]" % default if default else "")).strip() or default
+    except EOFError:
+        return default
+
+
+def _agreed(question):
+    return _ask(question + " (y/n)", "y").lower() in ("y", "yes")
+
+
+def _with_account(target):
+    """Ask for the account on the other machine. SSH would silently use the name from here, and
+    a wrong one looks just like a wrong password."""
+    r = subprocess.run(["ssh", "-G", "--", target], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    usual = next((line[5:] for line in r.stdout.splitlines() if line.startswith("user ")), "")
+    account = _ask("Account name on %s (run `whoami` there to see it)" % target, usual)
+    return target if account == usual else "%s@%s" % (account, target)
+
+
+def _accept_host_key(target):
+    print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. Compare it with what "
+          "this prints there:\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\nAnswer yes only "
+          "if they are the same.\n" % target, flush=True)
+    # The user answers SSH itself. Without a password: that comes with the next step.
+    subprocess.run(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "-o", "VerifyHostKeyDNS=no",
+                    "-o", "PreferredAuthentications=publickey", "-o", "RemoteCommand=none",
+                    "-o", "ClearAllForwardings=yes", "--", target, "true"],
+                   stdin=subprocess.DEVNULL)
+
+
+def _allow_login(target):
+    folder = os.path.join(os.path.expanduser("~"), ".ssh")
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    if not any(n.startswith("id_") and n.endswith(".pub") for n in names):
+        if not _agreed("\nThis machine has no SSH key. Create one without a passphrase?"):
+            return False
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f",
+                        os.path.join(folder, "id_ed25519")])
+    if not _agreed("\nCopy this machine's public key to %s, so that no password is needed?"
+                   % target):
+        return False
+    print("SSH now asks for the password of that account on the other machine, not of this one.",
+          flush=True)
+    return subprocess.run(["ssh-copy-id", target]).returncode == 0
+
+
+def connect(target, name=None):
+    """`link` for a person at a terminal: when SSH does not work yet, set it up together. SSH
+    itself asks about the host key and the password; neither passes through here."""
+    asked, tried = "@" in target, set()
+    while True:
+        try:
+            return link(target, name)
+        except Unreachable as e:
+            if not e.step or e.step in tried:
+                raise
+            if not asked:
+                asked, before = True, target
+                target = _with_account(target)
+                if target != before:
+                    continue
+            tried.add(e.step)
+            if e.step == "key":
+                _accept_host_key(target)
+            elif not _allow_login(target):
+                raise MsgError("not linked: %s does not accept this machine's key yet. If the "
+                               "password was refused, check the account name with `whoami` there "
+                               "and run: agent-msg link <account>@%s"
+                               % (target, target.split("@")[-1]))
 
 
 def _host(name):
@@ -1525,11 +1607,13 @@ def cmd_peers(args):
 
 
 def cmd_link(args):
-    name, linked, holds = link(args.target, args.name)
+    # An agent runs this without a terminal; then nothing is asked.
+    terminal = sys.stdin.isatty() and sys.stdout.isatty()
+    name, linked, holds = (connect if terminal else link)(args.target, args.name)
     print("linked %s. Send with: agent-msg send codex@%s \"...\"" % (name, name))
     if not linked and holds:
         print("Answers come back by themselves. Only if agents on %s should also start "
-              "conversations, link this machine there." % name)
+              "conversations, run agent-msg link <this machine's name> there too." % name)
     elif not linked:
         print("Answers from there need the way back: on %s, run agent-msg link <this machine's "
               "SSH name>." % name)

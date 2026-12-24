@@ -270,6 +270,72 @@ class RemoteTest(TwoMachines):
                 am.link("mini")
         self.assertEqual(am._hosts(), {})
 
+    def guided(self, answers, *steps):
+        """Run `connect`. Each step is the mode of the fake ssh after one started program."""
+        ran, steps, real = [], list(steps), subprocess.run
+
+        def run(command, **kw):
+            if "BatchMode=yes" in command:
+                return real(command, **kw)
+            ran.append(command)
+            if command[:2] == ["ssh", "-G"]:
+                return subprocess.CompletedProcess(command, 0, "host mini\nuser me\n", "")
+            code = 0
+            if command[0] != "ssh-keygen":
+                step = steps.pop(0)
+                code = 1 if step == "refused" else 0
+                self.mode("denied" if step == "refused" else step)
+            return subprocess.CompletedProcess(command, code)
+        with mock.patch.object(am.subprocess, "run", run), \
+                mock.patch("builtins.input", side_effect=answers) as asked, \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                return am.connect("mini"), ran, asked
+            except am.MsgError as e:
+                return str(e), ran, asked
+
+    def test_link_sets_up_ssh_together_with_the_user(self):
+        self.mode("key")
+        result, ran, _ = self.guided(["other", "y", "y"], "denied", "ok")
+        self.assertEqual(result, ("mini", False, True))
+        self.assertEqual(am._hosts()["mini"]["ssh"], "other@mini")
+        self.assertEqual([c[0] for c in ran], ["ssh", "ssh", "ssh-keygen", "ssh-copy-id"])
+        self.assertIn("StrictHostKeyChecking=ask", ran[1])
+        self.assertEqual(ran[3][1], "other@mini")
+
+    def test_link_asks_nothing_when_ssh_works(self):
+        result, ran, asked = self.guided([])
+        self.assertEqual((result[0], ran, asked.call_count), ("mini", [], 0))
+
+    def test_link_keeps_an_existing_key_and_account(self):
+        (self.here / ".ssh").mkdir()
+        (self.here / ".ssh/id_rsa.pub").write_text("key")
+        self.mode("denied")
+        result, ran, _ = self.guided(["", "y"], "ok")
+        self.assertEqual(result[0], "mini")
+        self.assertEqual([c[0] for c in ran], ["ssh", "ssh-copy-id"])
+        self.assertEqual(am._hosts()["mini"]["ssh"], "mini")
+
+    def test_link_stops_when_the_user_or_the_machine_refuses(self):
+        for mode, answers, steps, expected in (
+                ("key", ["me"], ["key"], "host key"),               # answered no to SSH
+                ("denied", ["me", "n"], [], "not linked"),          # wants no key
+                ("denied", ["me", "y", "n"], [], "not linked"),     # copies nothing
+                ("denied", ["me", "y", "y"], ["refused"], "check the account name"),
+                ("denied", ["me", "y", "y"], ["denied"], "refused the login")):
+            self.mode(mode)
+            with self.subTest(answers=answers, steps=steps):
+                self.assertRegex(self.guided(answers, *steps)[0], expected)
+        self.assertEqual(am._hosts(), {})
+
+    def test_link_without_a_terminal_asks_nothing(self):
+        self.mode("denied")
+        with mock.patch.object(am, "connect", side_effect=AssertionError("asked")), \
+                mock.patch("sys.stdin", io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(am.main(["link", "mini"]), 1)
+        self.assertIn("ssh-copy-id", error.getvalue())
+
     def test_machine_that_is_down_sends_nothing_and_can_be_retried(self):
         self.codex(self.there, "codex-app", self.b)
         am.link("mini")

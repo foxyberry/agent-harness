@@ -43,13 +43,16 @@ way; only `agent-msg off` stops that.
 
 ## Another machine
 
-This uses SSH, and it has to work without typing a password. Install the plugin on both machines
-and start one session on each. Then:
+This uses SSH. On the other machine, switch SSH on (Mac: System Settings > General > Sharing >
+Remote Login), install the plugin and start one session. Then run this in a terminal here:
 
 ```bash
-agent-msg link mini          # the name you use with ssh
-agent-msg peers mini
+agent-msg link mini          # the machine's name or address in your network
 ```
+
+If SSH was never used between the two, `link` leads you through it: the account name on the other
+machine, its fingerprint, and one time the password of that account. SSH asks for the last two
+itself; the harness does not see them. `agent-msg peers mini` then shows who is there.
 
 Now "ask codex on mini to run the tests" works, and so does
 `agent-msg send codex@mini "please run the tests"`.
@@ -69,8 +72,7 @@ project has none, name the session instead: take its id from `agent-msg peers mi
 `<id>@mini`. A port in the address is ignored, so two Git servers on one host name that both have
 a repository of the same owner and name count as one project.
 
-If the machine is new to SSH, run `ssh mini` once yourself and check the key it shows. The harness
-never accepts an unknown key for you. If a message did not get through, the error shows its id:
+The harness never accepts an unknown machine for you, so an agent cannot do the first `link`. If a message did not get through, the error shows its id:
 `agent-msg retry <id>` repeats it within 7 days, and it cannot arrive twice.
 
 ## Another tool
