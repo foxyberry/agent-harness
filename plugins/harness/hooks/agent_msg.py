@@ -60,7 +60,8 @@ CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 SSH_OPTIONS = ("BatchMode=yes",           # first, see `_by_hand`
                "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
                "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
-               "ConnectTimeout=8")
+               "ConnectTimeout=8",
+               "LogLevel=ERROR")          # what went wrong is read from what SSH says
 # A connection that waits has to notice that the network is gone, such as after sleep.
 SSH_WAIT_OPTIONS = ("ServerAliveInterval=15", "ServerAliveCountMax=3")
 SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
@@ -1137,25 +1138,14 @@ def _allow_login(target):
                        "the login without a password yourself, then run this again." % special[0])
     key = next((f for f in files if os.path.exists(f)), "")
     if not key:
-        # Only under SSH's own name for it: another one in the settings may mean something else,
-        # such as the public part of a key that an agent holds.
-        key = os.path.join(_account_home(), ".ssh", "id_ed25519")
-        if key not in files:
-            raise MsgError("not linked: your SSH settings for this machine name the key file %s, "
-                           "which does not exist. Set up the login without a password yourself, "
-                           "then run this again." % (files or ["(none)"])[0])
-        # `ssh-keygen` would write through a link whose file is missing, to a name nobody agreed to.
-        if os.path.lexists(key):
-            raise MsgError("not linked: %s is a link to a missing file. Set up the login without a "
-                           "password yourself, then run this again." % key)
-        if os.path.lexists(key + ".pub"):
-            raise MsgError("not linked: %s.pub exists without its private key %s. Set up the login "
-                           "without a password yourself, then run this again." % (key, key))
-        if not _agreed("\nThere is no SSH key here. Create %s without a passphrase?" % key):
-            return False
-        os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
-        if subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key]).returncode:
-            raise MsgError("not linked: the key %s could not be created" % key)
+        # Creating one is left to the user and `ssh-keygen`, which asks before it replaces a file.
+        usual = os.path.join(_account_home(), ".ssh", "id_ed25519")
+        if usual not in files or os.path.lexists(usual) or os.path.lexists(usual + ".pub"):
+            raise MsgError("not linked: SSH finds no private key here (looked for %s). Set up the "
+                           "login without a password yourself, then run this again."
+                           % ", ".join(files or ["none"]))
+        raise MsgError("not linked yet: this machine has no SSH key. Create one, once, and press "
+                       "Enter at every question:\n  ssh-keygen -t ed25519\nThen run this again.")
     public = _public_key(key)
     if not _agreed("\nLet the key %s log in to the account %s on %s, so that no password is needed?"
                    % (key, login["user"], login["hostname"])):
