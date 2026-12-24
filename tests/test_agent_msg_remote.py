@@ -295,6 +295,7 @@ class RemoteTest(TwoMachines):
             self.mode("denied" if step == "refused" else step)
             return subprocess.CompletedProcess(command, 1 if step == "refused" else 0)
         with mock.patch.object(am.subprocess, "run", run), \
+                mock.patch.object(am, "_account_home", lambda: str(self.here)), \
                 mock.patch("builtins.input", side_effect=answers) as asked, \
                 contextlib.redirect_stdout(io.StringIO()):
             try:
@@ -397,6 +398,24 @@ class RemoteTest(TwoMachines):
         result, ran, _ = self.guided(["me"])
         self.assertIn("without its private key", result)
         self.assertEqual(ran, [])
+
+    def test_link_creates_a_key_only_under_the_usual_name(self):
+        self.mode("denied")
+        for key in (".ssh/work.pub", ".ssh/work"):       # the first: a key that an agent holds
+            with self.subTest(key=key):
+                result, ran, _ = self.guided(["me", "y", "y"], key=key)
+                self.assertIn("which does not exist", result)
+                self.assertEqual(ran, [])
+                self.assertFalse((self.here / key).exists())
+
+    def test_key_files_are_in_the_home_of_the_account(self):
+        import pwd
+        answer = subprocess.CompletedProcess([], 0, "user me\nhostname mini\nport 22\n"
+                                             "identityfile ~/.ssh/id_ed25519\n", "")
+        with mock.patch.object(am.subprocess, "run", return_value=answer), \
+                mock.patch.dict(os.environ, HOME=str(self.here)):
+            self.assertEqual(am._ssh_settings("mini")[1],
+                             [pwd.getpwuid(os.getuid()).pw_dir + "/.ssh/id_ed25519"])
 
     def test_link_creates_no_key_that_ssh_would_not_use(self):
         self.mode("denied")

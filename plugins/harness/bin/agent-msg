@@ -26,6 +26,7 @@ import contextlib
 import fcntl
 import json
 import os
+import pwd
 import re
 import secrets
 import select
@@ -1067,7 +1068,13 @@ def _ssh_settings(target):
         raise MsgError("not linked: your SSH settings for %s are special (%s). Set up the login "
                        "without a password yourself, then run this again."
                        % (target, ", ".join(sorted(set(special))[:5])))
-    return login, [os.path.expanduser(v) for k, v in real if k == "identityfile"]
+    return login, [re.sub(r"^~(?=/)", lambda _: _account_home(), v)
+                   for k, v in real if k == "identityfile"]
+
+
+def _account_home():
+    """What SSH takes for `~`: the home folder of the account, whatever HOME says."""
+    return pwd.getpwuid(os.getuid()).pw_dir
 
 
 def _login_options(login):
@@ -1130,8 +1137,13 @@ def _allow_login(target):
                        "the login without a password yourself, then run this again." % special[0])
     key = next((f for f in files if os.path.exists(f)), "")
     if not key:
-        usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
-        key = usual if usual in files or not files else files[0]
+        # Only under SSH's own name for it: another one in the settings may mean something else,
+        # such as the public part of a key that an agent holds.
+        key = os.path.join(_account_home(), ".ssh", "id_ed25519")
+        if key not in files:
+            raise MsgError("not linked: your SSH settings for this machine name the key file %s, "
+                           "which does not exist. Set up the login without a password yourself, "
+                           "then run this again." % (files or ["(none)"])[0])
         if os.path.exists(key + ".pub"):
             raise MsgError("not linked: %s.pub exists without its private key %s. Set up the login "
                            "without a password yourself, then run this again." % (key, key))
