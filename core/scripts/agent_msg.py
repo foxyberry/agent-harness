@@ -9,6 +9,8 @@ How a message travels on one machine:
   waits for that file (see `wait`), then wakes the session.
 - **To any other tool**: a named mailbox (`join`) that the tool reads with `inbox --as`.
 - **To another machine**: the same script there, started over SSH that already works (`link`).
+  An answer from there waits in an outbox until this machine fetches it (see `watch`), so SSH
+  has to work in one direction only.
 
 Nothing runs all the time, and relaying a message never calls a model. The only cost is the
 turn in which the recipient reads it.
@@ -26,14 +28,17 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
-VERSION = 1                # of this script; the shared copy in ~/.agent-harness/bin never goes back
+VERSION = 2                # of this script; the shared copy in ~/.agent-harness/bin never goes back
 MAX_TEXT = 8000            # characters in one message
 MAX_HOPS = 12              # replies in one chain before a person has to step in
 MAX_PER_HOUR = 30          # messages from one session to another
@@ -52,7 +57,15 @@ CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 SSH_OPTIONS = ("BatchMode=yes", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
                "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
                "ConnectTimeout=8")
+# A connection that waits has to notice that the network is gone, such as after sleep.
+SSH_WAIT_OPTIONS = ("ServerAliveInterval=15", "ServerAliveCountMax=3")
 SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
+FETCH_HOURS = 24           # how long after the last message answers are waited for
+FETCH_WAIT = 900           # seconds one connection waits on the other machine
+FETCH_BATCH = 5
+FETCH_TICK = 2.0           # seconds between looks at what there is to do
+FETCH_BACKOFF = (5, 60)    # first and longest pause after a failed connection
+HAND_AGAIN = 60            # seconds until an answer for an ended session is tried again
 HAND_TRIES = 3             # times a Claude session is woken for the same message
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -588,9 +601,12 @@ def _set_status(mid, status, **extra):
 
 def prune(now=None):
     cutoff = (now or time.time()) - LOG_DAYS * 86400
-    for sub in ("log", "locks"):
-        folder = _dir(sub)
+    folders = [_dir(sub) for sub in ("log", "locks", "incoming", "fetch")]
+    folders += [_dir("outbox", node) for node in os.listdir(_dir("outbox"))]
+    for folder in folders:
         for name in os.listdir(folder):
+            if name.endswith(".lock"):       # held for as long as a process lives
+                continue
             path = os.path.join(folder, name)
             with contextlib.suppress(OSError):
                 if os.path.getmtime(path) < cutoff:
@@ -796,6 +812,8 @@ def send(to, text, me=None, reply_to=None, rows=None):
         if original["from"].get("one_way"):
             raise MsgError("that message came from a one-time command, which cannot be answered")
         to, hop = original["from"]["id"], original.get("hop", 0) + 1
+        if original.get("collects"):
+            return _hold(original, text, me, hop)
         if original["from"].get("node"):
             host = _host_of_node(original["from"]["node"])
             if not host:
@@ -867,15 +885,49 @@ class Unreachable(MsgError):
     """The other machine was certainly not reached, so nothing was delivered."""
 
 
-def _ssh(target, operation, request):
+def _run_waiting(command, text, timeout, children):
+    """Like `subprocess.run`, for a command that waits. Its input stays open: that the input
+    ends is how the other machine notices that nobody waits any more, even after a crash here.
+    `children` lets another thread stop it."""
+    with tempfile.TemporaryFile("w+") as errors:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=errors, text=True)
+        children.add(process)
+        timer = threading.Timer(timeout, process.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            with contextlib.suppress(OSError):       # it ended already; its error says why
+                process.stdin.write(text)
+                process.stdin.flush()
+            out = process.stdout.read()
+            code = process.wait()
+        finally:
+            timer.cancel()
+            process.kill()
+            process.wait()
+            children.discard(process)
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+            process.stdout.close()
+        errors.seek(0)
+        return subprocess.CompletedProcess(command, code, out, errors.read())
+
+
+def _ssh(target, operation, request, wait=0, children=None):
     """Run one operation of this script on another machine: JSON in, JSON out."""
     if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
         raise MsgError("not an SSH name: %r" % target)
+    options = SSH_OPTIONS + (SSH_WAIT_OPTIONS if children is not None else ())
+    command = ["ssh", "-T", *(a for o in options for a in ("-o", o)), "--", target,
+               '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation]
+    text = json.dumps(request) + "\n"
     try:
-        r = subprocess.run(
-            ["ssh", "-T", *(a for o in SSH_OPTIONS for a in ("-o", o)), "--", target,
-             '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation],
-            input=json.dumps(request), capture_output=True, text=True, timeout=SSH_TIMEOUT)
+        if children is not None:
+            r = _run_waiting(command, text, wait + SSH_TIMEOUT, children)
+        else:
+            r = subprocess.run(command, input=text, capture_output=True, text=True,
+                               timeout=SSH_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise MsgError("%s did not answer in %d s" % (target, SSH_TIMEOUT))
     except OSError as e:
@@ -904,7 +956,8 @@ def _ssh(target, operation, request):
 
 
 def link(target, name=None):
-    """Check the connection to another machine and remember it. Returns (name, linked back?)."""
+    """Check the connection to another machine and remember it.
+    Returns (name, linked back?, does it keep answers for this machine to fetch?)."""
     name = (name or target.split("@")[-1].split(".")[0]).lower()
     if not re.match(r"^[a-z0-9][a-z0-9-]{0,40}$", name):
         raise MsgError("choose a short name: agent-msg link %s --name mini" % target)
@@ -915,7 +968,7 @@ def link(target, name=None):
         hosts = {n: h for n, h in _hosts().items() if h.get("node") != answer["node"]}
         hosts[name] = {"ssh": target, "node": answer["node"]}
         _write(os.path.join(_dir(), "hosts.json"), hosts)
-    return name, bool(answer.get("linked"))
+    return name, bool(answer.get("linked")), bool(answer.get("holds"))
 
 
 def _host(name):
@@ -949,7 +1002,7 @@ def _push(msg, certain=True):
     connect does not prove that nothing was sent."""
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
-               "origin": msg["origin"], "node": msg["remote_node"]}
+               "origin": msg["origin"], "node": msg["remote_node"], "collects": True}
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
@@ -961,9 +1014,13 @@ def _push(msg, certain=True):
     except MsgError as e:
         certain = certain and isinstance(e, Unreachable)
         _set_status(msg["id"], "failed" if certain else "unknown")
+        if not certain and not msg["from"].get("one_way"):
+            _expect_answers(msg["remote_node"])
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
+    if answer.get("holds") and not msg["from"].get("one_way"):
+        _expect_answers(msg["remote_node"])
     target = dict(answer["to"], host=msg["to"]["host"])
     # `to.id` stays as it was: the hourly limit counts messages by it.
     _set_status(msg["id"], answer["status"], delivered_to=target)
@@ -984,18 +1041,189 @@ def retry(mid):
     return _push(msg, certain=certain)
 
 
-def _remote_operation(operation, request):
+# Answers from another machine. SSH often works in one direction only: a laptop accepts no
+# connections. So the machine that was asked keeps its answer in an outbox, and the one that
+# asked fetches it through a connection of its own. That connection waits on the other side, so
+# an answer arrives within seconds.
+#
+# An answer is stored here before it is confirmed, and removed there only after that. Its id
+# keeps it from being handed over twice.
+
+def _hold(original, text, me, hop):
+    """Keep an answer until the machine that asked fetches it."""
+    node = _safe_id(original["from"]["node"])
+    target = dict(original["from"])
+    msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": target, "text": text,
+           "ts": time.time(), "hop": hop, "reply_to": original["id"], "status": "held"}
+    with _lock("send-" + _safe_id(me["id"])):
+        _check_limits(me, target, hop)
+        _write(_log_path(msg["id"]), msg)
+        _write(os.path.join(_dir("outbox", node), msg["id"] + ".json"), msg)
+    prune()
+    return msg, target
+
+
+def _wait_for_answers(request, closed):
+    """The other side of `_fetch`: wait until there is an answer for that machine."""
+    node = _safe_id(request["from_node"])
+    folder = _dir("outbox", node)
+    for mid in request.get("done") or []:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(folder, _safe_id(mid) + ".json"))
+            _set_status(mid, "delivered")
+    end = time.monotonic() + min(float(request.get("wait") or 0), FETCH_WAIT)
+    while True:
+        _require_enabled()
+        found = sorted(_read_all(folder), key=lambda m: m.get("ts", 0))[:FETCH_BATCH]
+        if found or time.monotonic() >= end or closed():
+            return {"messages": [{k: m[k] for k in ("id", "from", "text", "hop", "reply_to")}
+                                 for m in found]}
+        time.sleep(1)
+
+
+def _input_closed():
+    ready, _, _ = select.select([sys.stdin], [], [], 0)
+    return bool(ready) and not os.read(sys.stdin.fileno(), 1)
+
+
+def _expect_answers(node):
+    _write(os.path.join(_dir("fetch"), _safe_id(node) + ".json"),
+           {"node": node, "until": time.time() + FETCH_HOURS * 3600})
+
+
+@contextlib.contextmanager
+def _only_one(name):
+    """Whether this process may do the job now. It never waits for another one."""
+    with open(os.path.join(_dir("fetch"), name + ".lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+def _receive(node, answer):
+    """Store a fetched answer. Where it goes is taken from the question in our own records, so
+    another machine can only answer what it was asked."""
+    mid = _safe_id(answer["id"])
+    question = _read(_log_path(str(answer.get("reply_to"))))
+    text = str(answer.get("text") or "")
+    if (not question or question.get("remote_node") != node or not text
+            or len(text) > MAX_TEXT or _read(_log_path(mid))):
+        return
+    sender = answer["from"]
+    _write(os.path.join(_dir("incoming"), mid + ".json"),
+           {"id": mid, "from": {"id": _safe_id(sender["id"]), "tool": str(sender["tool"]),
+                                "project": "", "node": node},
+            "to": _brief(question["from"]), "text": text, "ts": time.time(),
+            "hop": int(answer.get("hop") or 0), "reply_to": question["id"]})
+    _expect_answers(node)
+
+
+def _hand_incoming(later):
+    """Give stored answers to their sessions. One whose session has ended stays, for the case
+    that it is resumed; `later` keeps this process from trying it all the time."""
+    with _only_one("incoming") as mine:
+        for msg in _read_all(_dir("incoming")) if mine else []:
+            if later.get(msg["id"], 0) > time.monotonic():
+                continue
+            try:
+                if deliver(msg) == "unknown":
+                    _set_status(msg["id"], "unknown")
+            except MsgError:
+                later[msg["id"]] = time.monotonic() + HAND_AGAIN
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(_dir("incoming"), msg["id"] + ".json"))
+
+
+def _fetch(node, checked, children, stop, once=False):
+    """Fetch answers from one machine until none are expected any more.
+
+    After FETCH_HOURS it stops only once a last look has succeeded, so an answer that came while
+    this machine slept is not left behind. `checked` starts empty in each process: a new session
+    looks once, too."""
+    with _only_one(node) as mine:
+        done, pause = [], FETCH_BACKOFF[0]
+        while mine and enabled() and not stop.is_set():
+            name = _host_of_node(node)
+            until = (_read(os.path.join(_dir("fetch"), node + ".json")) or {}).get("until", 0)
+            now = time.time()
+            if not name or (until <= now and checked.get(node, 0) >= until and not done):
+                return
+            wait = 0 if once or until <= now else FETCH_WAIT
+            try:
+                answers = _ssh(_host(name)["ssh"], "collect",
+                               {"node": node, "from_node": _node(), "done": done, "wait": wait},
+                               wait=wait, children=children)["messages"]
+            except MsgError:
+                if once:
+                    return
+                stop.wait(pause)
+                pause = min(pause * 2, FETCH_BACKOFF[1])
+                continue
+            if not enabled():                # switched off meanwhile: it stays over there
+                return
+            done, pause = [], FETCH_BACKOFF[0]
+            for answer in answers:
+                with contextlib.suppress(MsgError, KeyError, TypeError, ValueError):
+                    _receive(node, answer)
+                done.append(answer["id"])
+            if not answers:
+                checked[node] = now
+                if once:
+                    return
+
+
+def _expected():
+    return [m["node"] for m in _read_all(_dir("fetch"))]
+
+
+def watch(stop):
+    """Runs next to the tools of an agent session and ends with it. Of all sessions on this
+    machine, one at a time waits for each other machine."""
+    threads, checked, children, later = {}, {}, set(), {}
+    while not stop.wait(FETCH_TICK):
+        try:
+            if not enabled():
+                for child in list(children):
+                    child.kill()
+                continue
+            for node in _expected():
+                if node not in threads or not threads[node].is_alive():
+                    threads[node] = threading.Thread(
+                        target=_fetch, args=(node, checked, children, stop), daemon=True)
+                    threads[node].start()
+            _hand_incoming(later)
+        except Exception:                    # the next round tries again
+            continue
+    for child in list(children):
+        child.kill()
+
+
+def fetch_now():
+    """For a tool that looks into its mailbox itself."""
+    for node in _expected() if enabled() else []:
+        _fetch(node, {}, set(), threading.Event(), once=True)
+    _hand_incoming({})
+
+
+def _remote_operation(operation, request, closed=lambda: False):
     """The receiving side of `_ssh`."""
     if operation == "hello":
-        return {"node": _node(), "linked": bool(_host_of_node(request.get("node")))}
+        return {"node": _node(), "linked": bool(_host_of_node(request.get("node"))),
+                "holds": True}
     _require_enabled()
+    if operation == "collect" and request.get("node") == _node():
+        return _wait_for_answers(request, closed)
     rows = sessions()
     if operation == "peers":
         return {"peers": [dict(_brief(s), project=project_name(s["project"]) if s["project"]
                                else "", updated=s.get("updated", 0), open=bool(s.get("open")),
                                blocked=bool(s.get("blocked")), title=s.get("title", ""))
                           for s in rows[:25]]}
-    if operation != "deliver":
+    if operation not in ("deliver", "collect"):
         raise MsgError("unknown operation; update the plugin on this machine")
     if request.get("node") != _node():      # the SSH name was given to another machine
         raise MsgError("this is a different machine than the one that was linked. Your user can "
@@ -1003,7 +1231,7 @@ def _remote_operation(operation, request):
     prune()
     known = _read(_log_path(request["id"]))
     if known:                                # a repeat: report it, choose nobody again
-        return {"to": _brief(known["to"]), "status": deliver(known)}
+        return {"to": _brief(known["to"]), "status": deliver(known), "holds": True}
     text = str(request.get("text") or "")
     if not text or len(text) > MAX_TEXT:
         raise MsgError("the message is empty or too long")
@@ -1018,11 +1246,13 @@ def _remote_operation(operation, request):
     target = resolve(str(request["spec"]), me, rows)
     msg = {"id": _safe_id(request["id"]), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": int(request.get("hop") or 0),
-           "reply_to": str(request.get("reply_to") or "")}
+           "reply_to": str(request.get("reply_to") or ""),
+           "collects": bool(request.get("collects"))}
     _check_limits(me, target, msg["hop"])
     return {"to": dict(_brief(target), open=bool(target.get("open")),
                        updated=target.get("updated", 0),
-                       blocked=bool(target.get("blocked"))), "status": deliver(msg)}
+                       blocked=bool(target.get("blocked"))), "status": deliver(msg),
+            "holds": True}
 
 
 def remote_peers(name):
@@ -1108,7 +1338,10 @@ def _remote_peers_text(name):
 def _sent_text(msg, target):
     title = ', "%s"' % " ".join(target["title"].split())[:60] if target.get("title") else ""
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
-    if msg["status"] == "unknown":
+    if msg["status"] == "held":
+        text += ("\nThe other machine fetches it by itself, within seconds while a Claude or "
+                 "Codex session with this plugin is open there.")
+    elif msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
     elif target.get("blocked"):
         text += ("\nThat Codex session waits for an approval and reads the message after it. If no "
@@ -1196,9 +1429,12 @@ def cmd_peers(args):
 
 
 def cmd_link(args):
-    name, linked = link(args.target, args.name)
+    name, linked, holds = link(args.target, args.name)
     print("linked %s. Send with: agent-msg send codex@%s \"...\"" % (name, name))
-    if not linked:
+    if not linked and holds:
+        print("Answers come back by themselves. Only if agents on %s should also start "
+              "conversations, link this machine there." % name)
+    elif not linked:
         print("Answers from there need the way back: on %s, run agent-msg link <this machine's "
               "SSH name>." % name)
 
@@ -1214,8 +1450,8 @@ def cmd_unlink(args):
 
 def cmd_remote(args):
     try:
-        request = json.load(sys.stdin)
-        answer = _remote_operation(args.operation, request)
+        request = json.loads(sys.stdin.readline())     # `collect` keeps its input open
+        answer = _remote_operation(args.operation, request, _input_closed)
     except MsgError as e:
         answer = {"error": str(e)}
     except OSError as e:                 # such as a full disk, maybe after the delivery
@@ -1247,6 +1483,8 @@ def _named(name):
 
 
 def cmd_inbox(args):
+    if args.name:
+        fetch_now()
     rows = take(_named(args.name)) if args.name else inbox(whoami(sessions()))
     print("\n\n".join(render(m) for m in rows) or "no messages")
 
@@ -1256,6 +1494,17 @@ def cmd_status(args):
     if not msg:
         raise MsgError("no message with id %s" % args.id)
     print("%s: %s -> %s [%s]" % (msg["id"], _who(msg["from"]), _who(msg["to"]), msg["status"]))
+
+
+def cmd_mcp(_args):
+    stop = threading.Event()
+    watcher = threading.Thread(target=watch, args=(stop,), daemon=True)
+    watcher.start()
+    try:
+        serve()
+    finally:
+        stop.set()
+        watcher.join(3)
 
 
 def cmd_join(args):
@@ -1313,7 +1562,7 @@ def build_parser():
     s.add_argument("name")
     s.set_defaults(func=cmd_join)
     sub.add_parser("mcp", help="serve the same functions as tools (used by the plugins)"
-                   ).set_defaults(func=lambda _args: serve())
+                   ).set_defaults(func=cmd_mcp)
     for name in ("on", "off"):
         sub.add_parser(name, help="switch messaging %s on this machine" % name).set_defaults(
             func=cmd_switch)

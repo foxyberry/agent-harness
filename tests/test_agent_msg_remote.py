@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -32,8 +33,9 @@ if mode in ("key", "denied", "down"):
 home = root + "/there"
 env = dict(os.environ, HOME=home, AGENT_MSG_HOME=home + "/.agent-harness/messages",
            CODEX_HOME=home + "/.codex")
-r = subprocess.run(["sh", "-c", sys.argv[-1]], input=sys.stdin.read(), text=True, env=env,
-                   capture_output=True)
+if mode == "ack-lost" and "collect" in sys.argv[-1]:
+    sys.exit(255)
+r = subprocess.run(["sh", "-c", sys.argv[-1]], text=True, env=env, capture_output=True)
 if mode == "lost-once":
     open(root + "/mode", "w").write("ok")
     sys.exit(255)
@@ -47,7 +49,7 @@ sys.exit(r.returncode)
 '''
 
 
-class RemoteTest(unittest.TestCase):
+class TwoMachines(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -107,16 +109,18 @@ class RemoteTest(unittest.TestCase):
     def log(self):
         return am._read_all(os.path.join(am.home(), "log"))
 
+
+class RemoteTest(TwoMachines):
     def test_message_reaches_the_same_project_on_the_other_machine(self):
         self.codex(self.there, "codex-other", str(self.there))
         self.codex(self.there, "codex-app", self.b)
-        self.assertEqual(am.link("me@mini.tail.ts.net"), ("mini", False))
+        self.assertEqual(am.link("me@mini.tail.ts.net"), ("mini", False, True))
         msg, target = am.send("codex@mini", "please review", me=self.me, rows=[])
         self.assertEqual((target["id"], target["host"], msg["status"]),
                          ("codex-app", "mini", "queued"))
         self.assertIn("please review", self.delivered())
 
-    def test_reply_comes_back_once_both_machines_are_linked(self):
+    def test_answer_to_an_older_version_needs_both_machines_linked(self):
         self.codex(self.there, "codex-app", self.b)
         self.codex(self.here, "codex-here", self.a)
         am.link("mini")
@@ -124,6 +128,8 @@ class RemoteTest(unittest.TestCase):
         msg, _ = am.send("codex@mini", "question", me=me, rows=[])
         with self.at(self.there):
             you = am.whoami(am.sessions(), codex_thread="codex-app")
+            asked = am._read(am._log_path(msg["id"]))       # an older version cannot fetch
+            am._write(am._log_path(msg["id"]), dict(asked, collects=False))
             with self.assertRaisesRegex(am.MsgError, "not linked"):
                 am.send(None, "answer", me=you, reply_to=msg["id"])
         # The way back runs through the same fake ssh, so the two homes trade places.
@@ -334,6 +340,241 @@ class RemoteTest(unittest.TestCase):
         lower = self.repo(self.root / "two", "git@git.example.com:team/app.git")
         self.assertEqual([am.project_origin(p) for p in (upper, lower)],
                          ["git.example.com/team/App", "git.example.com/team/app"])
+
+
+class OneWayAnswerTest(TwoMachines):
+    """Only this machine can reach the other one."""
+
+    def setUp(self):
+        super().setUp()
+        self.codex(self.there, "codex-app", self.b)
+        am.link("mini")
+        self.asker = am.join("openclaw")
+        self.checked = {}
+
+    def ask(self):
+        me = dict(self.asker, project=self.me["project"], cwd=self.a)
+        return am.send("codex@mini", "question", me=me, rows=[])[0]["id"]
+
+    def answer(self, mid, text="answer"):
+        with self.at(self.there):
+            you = am.whoami(am.sessions(), codex_thread="codex-app")
+            return am.send(None, text, me=you, reply_to=mid, rows=[])[0]
+
+    def held(self):
+        with self.at(self.there):
+            return [m["text"] for m in am._read_all(am._dir("outbox", self.node()))]
+
+    def node(self):
+        return am._read(self.here / ".agent-harness/messages/node.json")["id"]
+
+    def other(self):
+        return am._hosts()["mini"]["node"]
+
+    def fetch(self):
+        am._fetch(self.other(), self.checked, set(), threading.Event(), once=True)
+        am._hand_incoming({})
+
+    def texts(self):
+        return [m["text"] for m in am.take(self.asker, 100)]
+
+    def test_answers_are_fetched_once_and_then_removed_there(self):
+        mid = self.ask()
+        first = self.answer(mid, "started")
+        self.assertEqual(first["status"], "held")
+        self.fetch()
+        self.answer(mid, "done")                       # a second answer to the same question
+        self.fetch()
+        self.fetch()
+        self.assertEqual(self.texts(), ["started", "done"])
+        self.assertEqual(self.held(), [])
+        with self.at(self.there):
+            self.assertEqual(am._read(am._log_path(first["id"]))["status"], "delivered")
+
+    def test_the_exchange_can_go_on(self):
+        self.answer(self.ask())
+        self.fetch()
+        got = am.take(self.asker)[0]
+        self.assertIn("on mini", am.render(got))
+        back, _ = am.send(None, "and now?", me=self.asker, reply_to=got["id"], rows=[])
+        self.assertEqual((back["status"], back["hop"]), ("queued", 2))
+        self.answer(back["id"], "now this")
+        self.fetch()
+        self.assertEqual(self.texts(), ["now this"])
+
+    def test_more_answers_than_one_batch(self):
+        mid = self.ask()
+        for i in range(am.FETCH_BATCH + 2):
+            self.answer(mid, str(i))
+        self.fetch()
+        self.assertEqual(self.texts(), [str(i) for i in range(am.FETCH_BATCH + 2)])
+
+    def test_connection_lost_before_or_after_the_answer(self):
+        self.answer(self.ask())
+        for mode in ("lost", "down"):
+            self.mode(mode)
+            self.fetch()
+            self.assertEqual((self.texts(), self.held()), ([], ["answer"]))
+        self.mode("ok")
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), (["answer"], []))
+
+    def test_lost_confirmation_does_not_repeat_the_answer(self):
+        self.answer(self.ask())
+        real = am._ssh
+
+        def ssh(target, operation, request, **kw):
+            if request.get("done"):
+                raise am.MsgError("connection lost")
+            return real(target, operation, request, **kw)
+        with mock.patch.object(am, "_ssh", ssh):
+            self.fetch()
+        self.assertEqual((self.texts(), self.held()), (["answer"], ["answer"]))
+        self.fetch()                                  # it is offered again and only confirmed
+        self.assertEqual((self.texts(), self.held()), ([], []))
+
+    def test_crash_between_storing_and_handing_over(self):
+        self.answer(self.ask())
+        am._fetch(self.other(), {}, set(), threading.Event(), once=True)
+        self.assertEqual((self.texts(), self.held()), ([], []))
+        am._hand_incoming({})                         # what the next session does
+        self.assertEqual(self.texts(), ["answer"])
+
+    def test_answer_waits_until_an_ended_session_is_resumed(self):
+        self.answer(self.ask())
+        record = os.path.join(am._dir("sessions"), "name-openclaw.json")
+        os.rename(record, record + ".away")
+        self.fetch()
+        self.assertEqual(len(am._read_all(am._dir("incoming"))), 1)
+        os.rename(record + ".away", record)
+        am._hand_incoming({})
+        self.assertEqual(self.texts(), ["answer"])
+        self.assertEqual(am._read_all(am._dir("incoming")), [])
+
+    def test_answer_follows_a_cleared_claude_session(self):
+        pid = os.getpid()
+        old = am.register_claude("claude-old", self.a, pid, starting=True)
+        mid = am.send("codex@mini", "question", me=old, rows=[])[0]["id"]
+        self.answer(mid)
+        new = am.register_claude("claude-new", self.a, pid, starting=True)
+        self.fetch()
+        self.assertEqual([m["text"] for m in am.take(new)], ["answer"])
+
+    def test_only_answers_to_own_questions_are_accepted(self):
+        mid = self.ask()
+        good = {"id": "x1", "from": {"id": "codex-app", "tool": "codex"}, "text": "t",
+                "hop": 1, "reply_to": mid}
+        for bad in (dict(good, reply_to="unknown"), dict(good, reply_to=""),
+                    dict(good, id="../x"), dict(good, text="")):
+            with self.subTest(bad=bad), contextlib.suppress(am.MsgError):
+                am._receive(self.other(), bad)
+        am._receive("another-node", good)
+        self.assertEqual(am._read_all(am._dir("incoming")), [])
+        am._receive(self.other(), dict(good, to={"id": "someone-else"}))
+        self.assertEqual([m["to"]["id"] for m in am._read_all(am._dir("incoming"))],
+                         ["name-openclaw"])
+
+    def test_the_hourly_limit_counts_where_the_answer_is_written(self):
+        mid = self.ask()
+        with mock.patch.object(am, "MAX_PER_HOUR", 2):
+            self.answer(mid, "1")
+            self.answer(mid, "2")
+            with self.assertRaisesRegex(am.MsgError, "last hour"):
+                self.answer(mid, "3")
+            self.fetch()
+        self.assertEqual(self.texts(), ["1", "2"])
+
+    def test_switched_off_on_either_side(self):
+        self.answer(self.ask())
+        for home in (self.here, self.there):
+            off = home / ".agent-harness/messages/off"
+            off.write_text("")
+            self.fetch()
+            off.unlink()
+            self.assertEqual((self.texts(), self.held()), ([], ["answer"]))
+
+    def test_switched_off_during_a_wait_leaves_the_answer_there(self):
+        self.answer(self.ask())
+        real = am._ssh
+
+        def ssh(*args, **kw):
+            answer = real(*args, **kw)
+            open(os.path.join(am._dir(), "off"), "w").close()
+            return answer
+        with mock.patch.object(am, "_ssh", ssh):
+            self.fetch()
+        self.assertEqual(self.held(), ["answer"])
+
+    def test_after_the_window_one_successful_look_is_enough(self):
+        self.answer(self.ask())
+        am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
+                  {"node": self.other(), "until": time.time() - 60})
+        self.mode("down")
+        stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]), wait=mock.Mock())
+        am._fetch(self.other(), self.checked, set(), stop)       # asleep or offline: not done yet
+        self.assertEqual((stop.wait.call_count, self.checked), (2, {}))
+        self.mode("ok")
+        self.fetch()
+        self.assertEqual(self.texts(), ["answer"])
+        am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
+                  {"node": self.other(), "until": time.time() - 60})
+        am._fetch(self.other(), self.checked, set(), threading.Event())
+        with mock.patch.object(am, "_ssh", side_effect=AssertionError("asked again")):
+            am._fetch(self.other(), self.checked, set(), threading.Event())
+
+    def test_one_process_at_a_time_fetches(self):
+        with am._only_one(self.other()) as first, am._only_one(self.other()) as second:
+            self.assertEqual((first, second), (True, False))
+        with am._only_one(self.other()) as again:
+            self.assertTrue(again)
+
+    def test_one_time_commands_do_not_wait(self):
+        me = {"id": "terminal", "tool": "cli", "project": self.me["project"], "cwd": self.a}
+        am.send("codex@mini", "hi", me=me, rows=[])
+        self.assertEqual(am._expected(), [])
+
+    def test_the_other_side_stops_when_the_connection_closes(self):
+        env = dict(os.environ, HOME=str(self.there),
+                   AGENT_MSG_HOME=str(self.there / ".agent-harness/messages"))
+        process = subprocess.Popen(
+            [sys.executable, am.__file__, "remote", "collect"], env=env, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.kill)
+        process.stdin.write(json.dumps({"node": self.other(), "from_node": self.node(),
+                                        "wait": 600}) + "\n")
+        process.stdin.flush()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            process.wait(1.5)
+        process.stdin.close()
+        self.assertEqual(process.wait(10), 0)
+
+    def server(self):
+        process = subprocess.Popen([sys.executable, am.__file__, "mcp"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.addCleanup(process.stdin.close)
+        return process
+
+    def wait_for(self, expected):
+        got, end = [], time.monotonic() + 20
+        while got != expected and time.monotonic() < end:
+            got += self.texts()
+            time.sleep(0.2)
+        self.assertEqual(got, expected)
+
+    def test_a_running_session_gets_the_answer_and_another_one_takes_over(self):
+        mid = self.ask()
+        first, second = self.server(), self.server()
+        self.answer(mid, "one")
+        self.wait_for(["one"])
+        first.kill()                                  # a crash, with a connection open
+        self.answer(mid, "two")
+        self.wait_for(["two"])
+        second.stdin.close()                          # the normal end of a session
+        self.assertEqual(second.wait(10), 0)
+        self.assertEqual(self.held(), [])
 
 
 if __name__ == "__main__":
