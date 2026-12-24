@@ -809,7 +809,7 @@ def send(to, text, me=None, reply_to=None, rows=None):
                        "link instead." % (len(text), MAX_TEXT))
     rows = sessions() if rows is None else rows
     me = me or whoami(rows)
-    hop = 0
+    hop, follows = 0, False
     if reply_to:
         original = _read(_log_path(reply_to))
         if not original:
@@ -822,6 +822,7 @@ def send(to, text, me=None, reply_to=None, rows=None):
         to, hop = original["from"]["id"], original.get("hop", 0) + 1
         if original.get("collects"):
             return _hold(original, text, me, hop)
+        follows = bool(original.get("fetched"))
         if original["from"].get("node"):
             host = _host_of_node(original["from"]["node"])
             if not host:
@@ -829,7 +830,7 @@ def send(to, text, me=None, reply_to=None, rows=None):
                                "Your user can run: agent-msg link <its SSH name>")
             to += "@" + host
     if "@" in to:
-        return _send_remote(to, text, me, hop, reply_to)
+        return _send_remote(to, text, me, hop, reply_to, follows)
     target = resolve(to, me, rows)
     msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": hop, "reply_to": reply_to or ""}
@@ -1011,7 +1012,7 @@ def _host(name):
     return host
 
 
-def _send_remote(to, text, me, hop, reply_to):
+def _send_remote(to, text, me, hop, reply_to, follows=False):
     spec, _, name = to.rpartition("@")
     host = _host(name)
     # Until the other machine answers, the recipient is only known as what was asked for.
@@ -1020,7 +1021,7 @@ def _send_remote(to, text, me, hop, reply_to):
     msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": target, "text": text,
            "ts": time.time(), "hop": hop, "reply_to": reply_to or "", "status": "sending",
            "origin": project_origin(me.get("cwd")), "remote": host["ssh"],
-           "remote_node": host["node"], "spec": spec}
+           "remote_node": host["node"], "spec": spec, "follows": follows}
     with _lock("send-" + _safe_id(me["id"])):
         _check_limits(me, target, hop)
         _write(_log_path(msg["id"]), msg)
@@ -1034,12 +1035,12 @@ def _push(msg, certain=True):
     connect does not prove that nothing was sent."""
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
-               "origin": msg["origin"], "node": msg["remote_node"], "collects": True}
+               "origin": msg["origin"], "node": msg["remote_node"], "collects": True,
+               "follows": msg.get("follows", False)}
     # Before sending: if this process ends meanwhile, the answer is still asked for.
-    node = msg["remote_node"]
-    expected = node in _expected() or bool(msg["from"].get("one_way"))
+    # It stays after a failure, because another session may wait for the same machine.
     if not msg["from"].get("one_way"):
-        _expect_answers(node)
+        _expect_answers(msg["remote_node"])
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
@@ -1051,13 +1052,9 @@ def _push(msg, certain=True):
     except MsgError as e:
         certain = certain and isinstance(e, Unreachable)
         _set_status(msg["id"], "failed" if certain else "unknown")
-        if certain and not expected:
-            _expect_nothing(node)
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
-    if not answer.get("holds") and not expected:         # an older version answers directly
-        _expect_nothing(node)
     target = dict(answer["to"], host=msg["to"]["host"])
     # `to.id` stays as it was: the hourly limit counts messages by it.
     _set_status(msg["id"], answer["status"], delivered_to=target)
@@ -1112,6 +1109,7 @@ def _wait_for_answers(request, closed):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(folder, _safe_id(mid) + ".json"))
                 _set_status(mid, status)
+    prune()
     end = time.monotonic() + min(float(request.get("wait") or 0), FETCH_WAIT)
     while True:
         _require_enabled()
@@ -1130,11 +1128,6 @@ def _input_closed():
 def _expect_answers(node):
     _write(os.path.join(_dir("fetch"), _safe_id(node) + ".json"),
            {"node": node, "until": time.time() + FETCH_HOURS * 3600})
-
-
-def _expect_nothing(node):
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(os.path.join(_dir("fetch"), _safe_id(node) + ".json"))
 
 
 @contextlib.contextmanager
@@ -1222,14 +1215,17 @@ def _fetch(node, checked, children, stop, once=False):
             if not name or (until <= now and checked.get(node, 0) >= until and not done + refused):
                 return
             wait = 0 if once or until <= now else FETCH_WAIT
+            prune()
             try:
                 answers = _ssh(_host(name)["ssh"], "collect",
                                {"node": node, "from_node": _node(), "done": done,
                                 "refused": refused, "wait": wait},
                                wait=wait, children=children)["messages"]
-            except MsgError:
+            except MsgError as e:
                 if once:
                     return
+                if "unknown operation" in str(e):      # an older version, which answers directly
+                    pause = FETCH_WAIT
                 stop.wait(pause)
                 pause = min(pause * 2, FETCH_BACKOFF[1])
                 continue
@@ -1331,6 +1327,9 @@ def _remote_operation(operation, request, closed=lambda: False):
     answered = _read(_log_path(reply_to)) if reply_to else None
     if answered and me["node"] in (answered["to"].get("node"), answered.get("remote_node")):
         spec = answered["from"]["id"]        # after `/clear` another session than it was then
+    elif request.get("follows"):             # to a fetched answer: who wrote it is not known now
+        raise MsgError("that answer is not on record there any more. Send a new message instead "
+                       "of a reply.")
     target = resolve(spec, me, rows)
     msg = {"id": _safe_id(request["id"]), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": int(request.get("hop") or 0),

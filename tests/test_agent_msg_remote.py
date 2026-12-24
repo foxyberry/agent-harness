@@ -553,16 +553,35 @@ class OneWayAnswerTest(TwoMachines):
         am.fetch_now()
         self.assertEqual(self.texts(), ["answer"])
 
-    def test_nothing_is_expected_from_a_machine_that_got_nothing_or_answers_directly(self):
-        self.mode("down")
-        with self.assertRaises(am.MsgError):
-            self.ask()
-        self.assertEqual(am._expected(), [])
-        self.mode("ok")
+    def test_failed_question_leaves_other_sessions_waiting(self):
         real = am._ssh
-        with mock.patch.object(am, "_ssh", lambda *a, **k: dict(real(*a, **k), holds=False)):
+
+        def ssh(*args, **kw):
+            with mock.patch.object(am, "_ssh", real):
+                self.ask()                    # another session, while this one cannot connect
+            raise am.Unreachable("down")
+        with mock.patch.object(am, "_ssh", ssh), self.assertRaises(am.MsgError):
             self.ask()
-        self.assertEqual(am._expected(), [])
+        self.assertEqual(am._expected(), [self.other()])
+
+    def test_older_version_there_is_asked_rarely(self):
+        self.ask()
+        stop = mock.Mock(is_set=mock.Mock(side_effect=[False, True]), wait=mock.Mock())
+        with mock.patch.object(am, "_ssh", side_effect=am.Unreachable("unknown operation; x")):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        stop.wait.assert_called_once_with(am.FETCH_WAIT)
+
+    def test_expired_answers_and_records_are_removed_while_fetching(self):
+        self.answer(self.ask())
+        with self.at(self.there):
+            folder = am._dir("outbox", self.node())
+            for name in os.listdir(folder):
+                os.utime(os.path.join(folder, name), (time.time() - 15 * 86400,) * 2)
+        am._write(am._log_path("old"), {"id": "old", "from": {"id": "x"}, "to": {"id": "y"}})
+        os.utime(am._log_path("old"), (time.time() - 29 * 86400,) * 2)
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), ([], []))
+        self.assertFalse(os.path.exists(am._log_path("old")))
 
     def test_a_question_can_be_answered_as_long_as_its_machine_accepts_that(self):
         self.assertLessEqual(2 * am.HOLD_DAYS, am.LOG_DAYS)
@@ -591,6 +610,10 @@ class OneWayAnswerTest(TwoMachines):
         with self.at(self.there):
             self.assertEqual([[m["text"] for m in am.take(s)] for s in (again, new)],
                              [[], ["question", "and now?"]])
+            for m in self.log():              # later: who wrote the answer is not known now
+                os.unlink(am._log_path(m["id"]))
+        with self.assertRaisesRegex(am.MsgError, "(?s)not on record.*Nothing was sent"):
+            am.send(None, "still there?", me=self.asker, reply_to=got["id"], rows=[])
 
     def test_cleaning_keeps_a_question_that_cannot_be_read_now(self):
         mid = self.ask()
