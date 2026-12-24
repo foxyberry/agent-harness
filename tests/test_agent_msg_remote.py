@@ -501,6 +501,49 @@ class OneWayAnswerTest(TwoMachines):
         with self.at(self.there):
             self.assertEqual(am._read(am._log_path(late))["status"], "undelivered")
 
+    def test_removed_question_does_not_block_other_answers(self):
+        record = os.path.join(am._dir("sessions"), "name-openclaw.json")
+        first = self.ask()
+        self.answer(first, "one")
+        am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+        os.rename(record, record + ".away")
+        os.unlink(am._log_path(first))
+        am._hand_incoming({})                 # the session has ended
+        os.rename(record + ".away", record)
+        self.answer(self.ask(), "two")
+        self.fetch()
+        self.assertEqual(sorted(self.texts()), ["one", "two"])
+
+    def test_question_that_cannot_be_read_now_refuses_nothing(self):
+        mid = self.ask()
+        self.answer(mid)
+        os.chmod(am._log_path(mid), 0)
+        self.fetch()
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), ([], ["answer"]))
+        os.chmod(am._log_path(mid), 0o600)
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), (["answer"], []))
+
+    def test_answer_read_during_recovery_is_not_repeated(self):
+        self.answer(self.ask())
+        self.fetch()
+        mid = am._read_all(am._dir("mail", self.asker["id"]))[0]["id"]
+        am._set_status(mid, "sending")        # stopped right after the mailbox was written
+        reader = threading.Thread(target=self.texts)
+        real = am._read
+
+        def read(path):                       # the reader comes as soon as the status is read
+            data = real(path)
+            if path == am._log_path(mid) and not reader.ident:
+                reader.start()
+                reader.join(0.5)
+            return data
+        with mock.patch.object(am, "_read", read):
+            am._reopen_interrupted(mid)
+        reader.join()
+        self.assertEqual(am._read(am._log_path(mid))["status"], "read")
+
     def test_retry_after_the_other_machine_was_updated(self):
         self.mode("lost")
         with self.assertRaises(am.MsgError):
@@ -556,12 +599,21 @@ class OneWayAnswerTest(TwoMachines):
         am.fetch_now()
         self.assertEqual(self.texts(), ["answer"])
 
-    def test_a_connection_started_during_shutdown_is_stopped(self):
-        children = am._Children()
-        children.stop(close=True)
-        result = am._run_waiting([sys.executable, "-c", "import sys; sys.stdin.read()"], "x\n",
-                                 30, children)
-        self.assertEqual(result.returncode, -9)
+    def test_shutdown_leaves_no_connection_behind(self):
+        children, real, started = am._Children(), subprocess.Popen, []
+        stopper = threading.Thread(target=children.stop, kwargs={"close": True})
+
+        def popen(*args, **kw):
+            stopper.start()                   # shutdown begins while the process is started
+            stopper.join(0.3)
+            started.append(real(*args, **kw))
+            return started[0]
+        command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+        with mock.patch.object(am.subprocess, "Popen", popen):
+            self.assertEqual(am._run_waiting(command, "x\n", 30, children).returncode, -9)
+        stopper.join()
+        with self.assertRaises(OSError):
+            am._run_waiting(command, "x\n", 30, children)
 
     def test_switched_off_during_a_wait_leaves_the_answer_there(self):
         self.answer(self.ask())

@@ -680,7 +680,9 @@ def _to_mailbox(msg):
     """Put a message where its recipient looks now, even if `/clear` changed the id meanwhile."""
     with _lock("sessions"):
         if msg.get("fetched"):       # `/clear` moves the question, also while its answer waits
-            msg["to"]["id"] = _read(_log_path(msg["reply_to"]))["from"]["id"]
+            question = _read(_log_path(msg["reply_to"]))
+            if question:             # removed by now: the session known so far
+                msg["to"]["id"] = question["from"]["id"]
         sid = msg["to"]["id"]
         rows = _read_all(_dir("sessions"))
         rows = [s for s in rows if s["id"] == sid] or [s for s in rows if sid in _ids(s)]
@@ -892,15 +894,18 @@ class Unreachable(MsgError):
 
 
 class _Children:
-    """Processes that another thread can stop, including one that is just being started."""
+    """Processes that another thread can stop. Starting and stopping exclude each other, so none
+    is left behind when this program ends."""
     def __init__(self):
         self._lock, self._running, self._closed = threading.Lock(), set(), False
 
-    def add(self, process):
+    def start(self, command, **options):
         with self._lock:
-            self._running.add(process)
             if self._closed:
-                process.kill()
+                raise OSError("this session is ending")
+            process = subprocess.Popen(command, **options)
+            self._running.add(process)
+            return process
 
     def remove(self, process):
         with self._lock:
@@ -918,9 +923,8 @@ def _run_waiting(command, text, timeout, children):
     ends is how the other machine notices that nobody waits any more, even after a crash here.
     `children` lets another thread stop it."""
     with tempfile.TemporaryFile("w+") as errors:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=errors, text=True)
-        children.add(process)
+        process = children.start(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=errors, text=True)
         timer = threading.Timer(timeout, process.kill)
         timer.daemon = True
         timer.start()
@@ -1134,9 +1138,13 @@ def _only_one(name):
 
 def _receive(node, answer):
     """Store a fetched answer. Where it goes is taken from the question in our own records, so
-    another machine can only answer what it was asked. False when it is refused."""
+    another machine can only answer what it was asked. False when it is refused; OSError when
+    that cannot be told now."""
     mid = _safe_id(answer["id"])
-    question = _read(_log_path(str(answer.get("reply_to"))))
+    path = _log_path(str(answer.get("reply_to")))
+    question = _read(path)
+    if question is None and os.path.exists(path):
+        raise OSError("cannot read the question")
     text = str(answer.get("text") or "")
     if (not question or question.get("remote_node") != node or not text
             or len(text) > MAX_TEXT):
@@ -1153,14 +1161,15 @@ def _receive(node, answer):
     return True
 
 
-def _interrupted(mid):
-    """Did an earlier attempt stop before the message was in a mailbox? Only asked by the one
-    process that hands over, so no attempt is running."""
-    if (_read(_log_path(mid)) or {}).get("status") != "sending":
-        return False
+def _reopen_interrupted(mid):
+    """If an earlier attempt stopped before the message was in a mailbox, allow another one. Only
+    called by the one process that hands over, so no attempt is running. Readers change files
+    and status under the same lock."""
     with _lock("sessions"):
-        return not any(os.path.exists(os.path.join(_dir(box, owner), mid + ".json"))
-                       for box in ("mail", "handed") for owner in os.listdir(_dir(box)))
+        if (_read(_log_path(mid)) or {}).get("status") == "sending" and not any(
+                os.path.exists(os.path.join(_dir(box, owner), mid + ".json"))
+                for box in ("mail", "handed") for owner in os.listdir(_dir(box))):
+            _set_status(mid, "failed")
 
 
 def _hand_incoming(later):
@@ -1172,12 +1181,12 @@ def _hand_incoming(later):
                 return
             if later.get(msg["id"], 0) > time.monotonic():
                 continue
-            if msg["to"]["tool"] != "codex" and _interrupted(msg["id"]):
-                _set_status(msg["id"], "failed")         # certain, so it may be repeated
             try:
+                if msg["to"]["tool"] != "codex":
+                    _reopen_interrupted(msg["id"])
                 if deliver(msg) == "unknown":
                     _set_status(msg["id"], "unknown")
-            except MsgError:
+            except (MsgError, OSError):          # the others still get theirs
                 later[msg["id"]] = time.monotonic() + HAND_AGAIN
                 continue
             with contextlib.suppress(FileNotFoundError):
@@ -1212,13 +1221,23 @@ def _fetch(node, checked, children, stop, once=False):
                 continue
             if not enabled():                # switched off meanwhile: it stays over there
                 return
-            done, refused, pause = [], [], FETCH_BACKOFF[0]
+            done, refused, postponed = [], [], False
             for answer in answers:
                 try:
                     stored = _receive(node, answer)
+                except OSError:              # not confirmed, so it is offered again
+                    postponed = True
+                    continue
                 except (MsgError, KeyError, TypeError, ValueError):
                     stored = False
                 (done if stored else refused).append(answer["id"])
+            if postponed:
+                if once:
+                    return
+                stop.wait(pause)
+                pause = min(pause * 2, FETCH_BACKOFF[1])
+                continue
+            pause = FETCH_BACKOFF[0]
             if not answers:
                 checked[node] = now
                 if once:
@@ -1278,8 +1297,9 @@ def _remote_operation(operation, request, closed=lambda: False):
     known = _read(_log_path(request["id"]))
     if known:                                # a repeat: report it, choose nobody again
         if request.get("collects") and not known.get("collects"):
-            known["collects"] = True         # this plugin was updated since the first attempt
-            _set_status(known["id"], known["status"], collects=True)
+            with _lock("sessions"):          # updated since the first attempt; see `_readdress`
+                known = dict(_read(_log_path(known["id"])) or known, collects=True)
+                _write(_log_path(known["id"]), known)
         return {"to": _brief(known["to"]), "status": deliver(known),
                 "holds": bool(known.get("collects"))}
     text = str(request.get("text") or "")
@@ -1389,8 +1409,9 @@ def _sent_text(msg, target):
     title = ', "%s"' % " ".join(target["title"].split())[:60] if target.get("title") else ""
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "held":
-        text += ("\nThe other machine fetches it by itself: within seconds while a Claude or "
-                 "Codex session is open there, otherwise when one is started.")
+        text += ("\nThe other machine fetches it by itself: within seconds if a Claude or Codex "
+                 "session is open there and the last message is less than %d hours old, "
+                 "otherwise when a session is started there." % FETCH_HOURS)
     elif msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
     elif target.get("blocked"):
