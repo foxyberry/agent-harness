@@ -953,13 +953,19 @@ def _run_waiting(command, text, timeout, children, keep_open=True):
         return subprocess.CompletedProcess(command, code, out, errors.read())
 
 
+_REMOTE = '"$HOME/.agent-harness/bin/agent-msg" remote '
+
+
+def _options(options):
+    return [a for o in options for a in ("-o", o)]
+
+
 def _ssh(target, operation, request, wait=0, children=None):
     """Run one operation of this script on another machine: JSON in, JSON out."""
     if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
         raise MsgError("not an SSH name: %r" % target)
     options = SSH_OPTIONS + (SSH_WAIT_OPTIONS if children is not None else ())
-    command = ["ssh", "-T", *(a for o in options for a in ("-o", o)), "--", target,
-               '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation]
+    command = ["ssh", "-T", *_options(options), "--", target, _REMOTE + operation]
     text = json.dumps(request) + "\n"
     try:
         if children is not None:
@@ -986,7 +992,7 @@ def _ssh(target, operation, request, wait=0, children=None):
         raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
                           "terminal, check the key it shows, and try again." % (target, target),
                           "key")
-    if "Permission denied" in error:
+    if r.returncode == 255 and "Permission denied (" in error:     # from SSH, not from a file
         raise Unreachable("%s refused the login. SSH has to work without a password: add this "
                           "machine's public key there (ssh-copy-id -i <your key>.pub %s)."
                           % (target, target),
@@ -1027,12 +1033,23 @@ def _agreed(question):
 
 
 def _ssh_settings(target):
-    """What SSH would use for this machine: its account name and key files, in order."""
-    r = subprocess.run(["ssh", "-G", "--", target], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL)
-    pairs = [line.partition(" ")[::2] for line in r.stdout.splitlines()]
-    return (next((v for k, v in pairs if k == "user"), ""),
-            [os.path.expanduser(v) for k, v in pairs if k == "identityfile"])
+    """What SSH would use for this machine: its account name and key files, in order. Settings can
+    depend on the command (`Match command`); then the key would be copied for another login than
+    the one that is used later, so that is left to the user."""
+    found = []
+    for command in ([_REMOTE + "hello"], []):
+        r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), "--", target, *command],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        pairs = [line.partition(" ")[::2] for line in r.stdout.splitlines()]
+        found.append([(k, v) for k, v in pairs
+                      if k in ("user", "hostname", "port", "proxyjump", "proxycommand",
+                               "identityfile")])
+    account = dict(found[0]).get("user")
+    if r.returncode or not account or found[0] != found[1]:
+        raise MsgError("not linked: your SSH settings for %s could not be read or depend on the "
+                       "command. Set up the login without a password yourself, then run this again."
+                       % target)
+    return account, [os.path.expanduser(v) for k, v in found[0] if k == "identityfile"]
 
 
 def _with_account(target):

@@ -270,18 +270,19 @@ class RemoteTest(TwoMachines):
                 am.link("mini")
         self.assertEqual(am._hosts(), {})
 
-    def guided(self, answers, *steps, key=".ssh/id_ed25519", keygen=0):
+    def guided(self, answers, *steps, key=".ssh/id_ed25519", keygen=0,
+               settings=None):
         """Run `connect`. Each step is the mode of the fake ssh after one started program."""
         ran, steps, real = [], list(steps), subprocess.run
         self.key = str(self.here / key)
+        settings = settings or (lambda _command: "user me\nidentityfile %s\n" % self.key)
 
         def run(command, **kw):
+            if command[:2] == ["ssh", "-G"]:
+                return subprocess.CompletedProcess(command, 0, settings(command), "")
             if "BatchMode=yes" in command:
                 return real(command, **kw)
             ran.append(command)
-            if command[:2] == ["ssh", "-G"]:
-                return subprocess.CompletedProcess(command, 0, "host mini\nuser me\nidentityfile %s\n"
-                                                   % self.key, "")
             code = keygen
             if command[0] == "ssh-keygen":
                 if not code:
@@ -304,10 +305,10 @@ class RemoteTest(TwoMachines):
         result, ran, _ = self.guided(["other", "y", "y"], "denied", "ok")
         self.assertEqual(result, ("mini", False, True))
         self.assertEqual(am._hosts()["mini"]["ssh"], "other@mini")
-        self.assertEqual([c[0] for c in ran], ["ssh", "ssh", "ssh", "ssh-keygen", "ssh-copy-id"])
-        self.assertIn("StrictHostKeyChecking=ask", ran[1])
-        self.assertEqual(ran[3][-2:], ["-f", self.key])
-        self.assertEqual(ran[4][1:], ["-i", self.key + ".pub", "other@mini"])
+        self.assertEqual([c[0] for c in ran], ["ssh", "ssh-keygen", "ssh-copy-id"])
+        self.assertIn("StrictHostKeyChecking=ask", ran[0])
+        self.assertEqual(ran[1][-2:], ["-f", self.key])
+        self.assertEqual(ran[2][1:], ["-i", self.key + ".pub", "other@mini"])
 
     def test_link_asks_nothing_when_ssh_works(self):
         result, ran, asked = self.guided([])
@@ -319,7 +320,7 @@ class RemoteTest(TwoMachines):
         self.mode("denied")
         result, ran, _ = self.guided(["", "y"], "ok")
         self.assertEqual(result[0], "mini")
-        self.assertEqual([c[0] for c in ran], ["ssh", "ssh", "ssh-copy-id"])
+        self.assertEqual([c[0] for c in ran], ["ssh-copy-id"])
         self.assertEqual(am._hosts()["mini"]["ssh"], "mini")
 
     def test_link_stops_when_the_user_or_the_machine_refuses(self):
@@ -345,7 +346,7 @@ class RemoteTest(TwoMachines):
         self.mode("denied")
         result, ran, _ = self.guided(["me"])
         self.assertIn("ssh-keygen -y", result)
-        self.assertEqual({c[0] for c in ran}, {"ssh"})
+        self.assertEqual(ran, [])
 
     def test_link_copies_only_a_file_with_one_key(self):
         (self.here / ".ssh").mkdir()
@@ -353,7 +354,7 @@ class RemoteTest(TwoMachines):
         self.mode("denied")
         result, ran, _ = self.guided(["me"])
         self.assertIn("exactly one key", result)
-        self.assertEqual({c[0] for c in ran}, {"ssh"})
+        self.assertEqual(ran, [])
 
     def test_link_creates_no_key_that_ssh_would_not_use(self):
         self.mode("denied")
@@ -367,6 +368,22 @@ class RemoteTest(TwoMachines):
                                                           lambda _t, key=key: ("me", [key])):
                 self.assertIn("name the key file", self.guided(["me"])[0])
         self.assertIn("could not be created", self.guided(["me", "y"], keygen=1)[0])
+
+    def test_link_stops_when_ssh_settings_are_unclear(self):
+        def by_command(command):              # Match host mini command *agent-msg*
+            return "user %s\n" % ("build" if "agent-msg" in command[-1] else "admin")
+        self.mode("denied")
+        for settings in (by_command, lambda _command: ""):
+            result, ran, _ = self.guided([], settings=settings)
+            self.assertIn("could not be read or depend on", result)
+            self.assertEqual(ran, [])
+
+    def test_file_error_there_is_not_a_refused_login(self):
+        answer = subprocess.CompletedProcess([], 2, "", "python3: Permission denied")
+        with mock.patch.object(am.subprocess, "run", return_value=answer), \
+                self.assertRaises(am.MsgError) as caught:
+            am.link("mini")
+        self.assertNotIsInstance(caught.exception, am.Unreachable)
 
     def test_link_names_a_missing_program(self):
         self.mode("denied")
