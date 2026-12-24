@@ -56,7 +56,8 @@ CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 # are about trust. The others would break a call that runs one command and reads its output: a
 # preset command, port forwards that are already in use, and a shared connection that keeps
 # running in the background and holds the output open.
-SSH_OPTIONS = ("BatchMode=yes", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
+SSH_OPTIONS = ("BatchMode=yes",           # first, see `_by_hand`
+               "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
                "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
                "ConnectTimeout=8")
 # A connection that waits has to notice that the network is gone, such as after sleep.
@@ -1044,12 +1045,12 @@ def _ssh_settings(target):
         found.append(not r.returncode and
                      [(k, v) for k, v in pairs if k in ("user", "hostname", "port", "proxyjump",
                                                         "proxycommand", "identityfile")])
-    login = {k: v for k, v in found[0] or [] if k in ("user", "hostname", "port")}
-    if (found[0] != found[1] or len(login) != 3
+    login = {k: v for k, v in found[0] or [] if k != "identityfile" and v != "none"}
+    if (found[0] != found[1] or set(login) != {"user", "hostname", "port"}
             or not all(re.match(r"^[\w.:%@+-]+$", v) for v in login.values())):
-        raise MsgError("not linked: your SSH settings for %s could not be read or depend on the "
-                       "command. Set up the login without a password yourself, then run this again."
-                       % target)
+        raise MsgError("not linked: your SSH settings for %s could not be read, use a proxy or depend "
+                       "on the command. Set up the login without a password yourself, then run this "
+                       "again." % target)
     return login, [os.path.expanduser(v) for k, v in found[0] if k == "identityfile"]
 
 
@@ -1061,32 +1062,63 @@ def _with_account(target):
     return target if account == usual else "%s@%s" % (account, target)
 
 
+def _by_hand(login, command, *options, **kw):
+    """Run SSH for a step in which the user answers its questions. `-F none`: no settings file, so
+    nothing but `login` decides where it goes."""
+    options = options + SSH_OPTIONS[1:] + (           # the first value of an option counts
+        "ControlPath=none", "User=" + login["user"], "HostName=" + login["hostname"],
+        "Port=" + login["port"])
+    return subprocess.run(["ssh", "-T", "-F", "none", *_options(options), "--", login["hostname"],
+                           command], text=True, **kw).returncode == 0
+
+
 def _accept_host_key(target):
+    login = _ssh_settings(target)[0]
     print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. To compare, run this "
           "there:\n  for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done\nAnswer yes "
           "only if one of its lines has the same fingerprint.\n" % target, flush=True)
-    # The user answers SSH itself. Without a password: that comes with the next step.
-    subprocess.run(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "-o", "VerifyHostKeyDNS=no",
-                    "-o", "PreferredAuthentications=publickey", "-o", "RemoteCommand=none",
-                    "-o", "ClearAllForwardings=yes", "--", target, "true"],
-                   stdin=subprocess.DEVNULL)
+    # Without a password: that comes with the next step. SSH asks on the terminal itself; what it
+    # reports besides, that the login is refused so far, would look like a failure here.
+    _by_hand(login, "true", "StrictHostKeyChecking=ask", "PreferredAuthentications=publickey",
+             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# Adds the key it reads to the account's list, on a line of its own.
+_ADD_KEY = ("exec sh -c 'cd && umask 077 && mkdir -p .ssh && { [ -z \"$(tail -c 1 "
+            ".ssh/authorized_keys 2>/dev/null)\" ] || echo >> .ssh/authorized_keys; } && "
+            "cat >> .ssh/authorized_keys'")
+
+
+def _public_key(key):
+    """The public part, from the private key itself: a `.pub` file next to it may be an old one.
+    Only for a key with a passphrase that file is all there is."""
+    r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", key], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    text = r.stdout
+    if r.returncode:
+        with contextlib.suppress(OSError), open(key + ".pub", encoding="utf-8",
+                                                errors="replace") as f:
+            text = f.read()
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    if len(lines) != 1:
+        raise MsgError("not linked: there is no single public key for %s. Set up the login without "
+                       "a password yourself, then run this again." % key)
+    return lines[0] + "\n"
 
 
 def _allow_login(target):
-    """Copy one key, named to the user, and never others that an SSH agent may hold."""
+    """Let one key, named to the user, log in there. Not with `ssh-copy-id`: it can take several
+    keys, and the user's SSH settings can send the commands it runs elsewhere."""
     login, files = _ssh_settings(target)
     # Only plain paths: SSH fills in signs such as %h itself, and `none` means no file at all.
     special = [f for f in files if not re.match(r"^/[\w./@+-]+$", f)]
     if special:
         raise MsgError("not linked: your SSH settings for this machine name the key file %r. Set up "
                        "the login without a password yourself, then run this again." % special[0])
-    key = next((f for f in files if os.path.exists(f) and os.path.exists(f + ".pub")), "")
+    key = next((f for f in files if os.path.exists(f)), "")
     if not key:
         usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
         key = usual if usual in files or not files else files[0]
-        if os.path.exists(key):
-            raise MsgError("not linked: %s exists without its public part. Create that with: "
-                           "ssh-keygen -y -f %s > %s.pub" % (key, key, key))
         if os.path.exists(key + ".pub"):
             raise MsgError("not linked: %s.pub exists without its private key %s. Set up the login "
                            "without a password yourself, then run this again." % (key, key))
@@ -1095,20 +1127,15 @@ def _allow_login(target):
         os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
         if subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key]).returncode:
             raise MsgError("not linked: the key %s could not be created" % key)
-    with open(key + ".pub", encoding="utf-8", errors="replace") as f:
-        if sum(1 for line in f if line.strip() and not line.startswith("#")) != 1:
-            raise MsgError("not linked: %s.pub does not hold exactly one key. Copy the right one "
-                           "yourself, then run this again." % key)
-    if not _agreed("\nCopy the public key %s.pub to %s, so that no password is needed?"
-                   % (key, target)):
+    public = _public_key(key)
+    if not _agreed("\nLet the key %s log in to the account %s on %s, so that no password is needed?"
+                   % (key, login["user"], login["hostname"])):
         return False
-    print("SSH now asks for the password of the account %s on the other machine, not of this one. If "
-          "your key has a passphrase, it may ask for that first." % login["user"], flush=True)
-    # Said explicitly, because the settings could name another login for the commands it runs, or
-    # an open connection to another account.
-    exactly = _options(("User=" + login["user"], "HostName=" + login["hostname"],
-                        "Port=" + login["port"], "ControlPath=none"))
-    return subprocess.run(["ssh-copy-id", "-i", key + ".pub", *exactly, target]).returncode == 0
+    print("SSH now asks for the password of the account %s on the other machine, not of this one."
+          % login["user"], flush=True)
+    # The host key was accepted before; an unknown one is refused here.
+    return _by_hand(login, _ADD_KEY, "PreferredAuthentications=keyboard-interactive,password",
+                    input=public)
 
 
 def connect(target, name=None):
@@ -1116,6 +1143,8 @@ def connect(target, name=None):
     itself asks about the host key and the password; neither passes through here."""
     try:
         return _connect(target, name)
+    except KeyboardInterrupt:
+        raise MsgError("\nstopped, not linked")
     except FileNotFoundError as e:
         raise MsgError("not linked: %s is not installed here. Install it, or set up SSH without a "
                        "password yourself, and run this again." % e.filename)
@@ -1128,7 +1157,7 @@ def _connect(target, name):
             return link(target, name)
         except Unreachable as e:
             if e.step == "login" and e.step in tried:
-                raise MsgError("not linked: the key was copied, but %s still refuses the login. If "
+                raise MsgError("not linked: the key was added, but %s still refuses the login. If "
                                "the key has a passphrase, load it with ssh-add and run this again."
                                % target)
             if not e.step or e.step in tried:
