@@ -290,6 +290,7 @@ class RemoteTest(TwoMachines):
             code = keygen
             if command[0] == "ssh-keygen":
                 if not code:
+                    pathlib.Path(self.key).write_text("private")
                     pathlib.Path(self.key + ".pub").write_text("ssh-ed25519 AAAA me\n")
             else:
                 step = steps.pop(0)
@@ -314,7 +315,8 @@ class RemoteTest(TwoMachines):
         self.assertEqual(ran[1][-2:], ["-f", self.key])
         # The login is said explicitly, so no setting can choose another one for the copy.
         self.assertEqual(ran[2][1:], ["-i", self.key + ".pub", "-o", "User=other", "-o",
-                                      "HostName=mini.lan", "-o", "Port=22", "other@mini"])
+                                      "HostName=mini.lan", "-o", "Port=22", "-o",
+                                      "ControlPath=none", "other@mini"])
 
     def test_link_asks_nothing_when_ssh_works(self):
         result, ran, asked = self.guided([])
@@ -322,11 +324,16 @@ class RemoteTest(TwoMachines):
 
     def test_link_keeps_an_existing_key_and_account(self):
         (self.here / ".ssh").mkdir()
-        (self.here / ".ssh/id_ed25519.pub").write_text("key")
+        (self.here / ".ssh/id_rsa.pub").write_text("its private key was moved away")
+        for name in ("id_ed25519", "id_ed25519.pub"):
+            (self.here / ".ssh" / name).write_text("key")
         self.mode("denied")
-        result, ran, _ = self.guided(["", "y"], "ok")
+        def settings(_command):
+            return ("user me\nhostname mini\nport 22\n" + "".join(
+                "identityfile %s\n" % (self.here / ".ssh" / n) for n in ("id_rsa", "id_ed25519")))
+        result, ran, _ = self.guided(["", "y"], "ok", settings=settings)
         self.assertEqual(result[0], "mini")
-        self.assertEqual([c[0] for c in ran], ["ssh-copy-id"])
+        self.assertEqual([c[:3] for c in ran], [["ssh-copy-id", "-i", self.key + ".pub"]])
         self.assertEqual(am._hosts()["mini"]["ssh"], "mini")
 
     def test_link_stops_when_the_user_or_the_machine_refuses(self):
@@ -340,8 +347,9 @@ class RemoteTest(TwoMachines):
                 ("denied", ["me", "y", "y"], ["refused"], "check the account name"),
                 ("denied", ["me", "y", "y"], ["denied"], "still refuses the login")):
             self.mode(mode)
-            with contextlib.suppress(FileNotFoundError):
-                (self.here / ".ssh/id_ed25519.pub").unlink()
+            for name in ("id_ed25519", "id_ed25519.pub"):
+                with contextlib.suppress(FileNotFoundError):
+                    (self.here / ".ssh" / name).unlink()
             with self.subTest(answers=answers, steps=steps):
                 self.assertRegex(self.guided(answers, *steps)[0], expected)
         self.assertEqual(am._hosts(), {})
@@ -358,6 +366,8 @@ class RemoteTest(TwoMachines):
         (self.here / ".ssh").mkdir()
         (self.here / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 A me\nssh-ed25519 B you\n")
         self.mode("denied")
+        self.assertIn("without its private key", self.guided(["me"])[0])
+        (self.here / ".ssh/id_ed25519").write_text("private")
         result, ran, _ = self.guided(["me"])
         self.assertIn("exactly one key", result)
         self.assertEqual(ran, [])

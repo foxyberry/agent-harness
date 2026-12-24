@@ -1080,13 +1080,16 @@ def _allow_login(target):
     if special:
         raise MsgError("not linked: your SSH settings for this machine name the key file %r. Set up "
                        "the login without a password yourself, then run this again." % special[0])
-    key = next((f for f in files if os.path.exists(f + ".pub")), "")
+    key = next((f for f in files if os.path.exists(f) and os.path.exists(f + ".pub")), "")
     if not key:
         usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
         key = usual if usual in files or not files else files[0]
         if os.path.exists(key):
             raise MsgError("not linked: %s exists without its public part. Create that with: "
                            "ssh-keygen -y -f %s > %s.pub" % (key, key, key))
+        if os.path.exists(key + ".pub"):
+            raise MsgError("not linked: %s.pub exists without its private key %s. Set up the login "
+                           "without a password yourself, then run this again." % (key, key))
         if not _agreed("\nThere is no SSH key here. Create %s without a passphrase?" % key):
             return False
         os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
@@ -1101,9 +1104,10 @@ def _allow_login(target):
         return False
     print("SSH now asks for the password of the account %s on the other machine, not of this one. If "
           "your key has a passphrase, it may ask for that first." % login["user"], flush=True)
-    # Said explicitly, because the settings could name another login for the commands it runs.
+    # Said explicitly, because the settings could name another login for the commands it runs, or
+    # an open connection to another account.
     exactly = _options(("User=" + login["user"], "HostName=" + login["hostname"],
-                        "Port=" + login["port"]))
+                        "Port=" + login["port"], "ControlPath=none"))
     return subprocess.run(["ssh-copy-id", "-i", key + ".pub", *exactly, target]).returncode == 0
 
 
