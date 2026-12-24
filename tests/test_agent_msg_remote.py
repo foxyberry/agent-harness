@@ -275,11 +275,15 @@ class RemoteTest(TwoMachines):
         """Run `connect`. Each step is the mode of the fake ssh after one started program."""
         ran, steps, real = [], list(steps), subprocess.run
         self.key = str(self.here / key)
-        settings = settings or (lambda _command: "user me\nidentityfile %s\n" % self.key)
+        settings = settings or (lambda _command: "user %s\nhostname mini.lan\nport 22\n"
+                                "identityfile %s\n" % ("other" if "other@mini" in _command
+                                                       else "me", self.key))
 
         def run(command, **kw):
             if command[:2] == ["ssh", "-G"]:
-                return subprocess.CompletedProcess(command, 0, settings(command), "")
+                out = settings(command)
+                out, code = out if isinstance(out, tuple) else (out, 0)
+                return subprocess.CompletedProcess(command, code, out, "")
             if "BatchMode=yes" in command:
                 return real(command, **kw)
             ran.append(command)
@@ -308,7 +312,9 @@ class RemoteTest(TwoMachines):
         self.assertEqual([c[0] for c in ran], ["ssh", "ssh-keygen", "ssh-copy-id"])
         self.assertIn("StrictHostKeyChecking=ask", ran[0])
         self.assertEqual(ran[1][-2:], ["-f", self.key])
-        self.assertEqual(ran[2][1:], ["-i", self.key + ".pub", "other@mini"])
+        # The login is said explicitly, so no setting can choose another one for the copy.
+        self.assertEqual(ran[2][1:], ["-i", self.key + ".pub", "-o", "User=other", "-o",
+                                      "HostName=mini.lan", "-o", "Port=22", "other@mini"])
 
     def test_link_asks_nothing_when_ssh_works(self):
         result, ran, asked = self.guided([])
@@ -365,15 +371,18 @@ class RemoteTest(TwoMachines):
                 self.assertIn("name the key file", self.guided(["me"], key=key)[0])
         for key in ("none", "id_mini"):       # joined to an absolute path these would look plain
             with self.subTest(key=key), mock.patch.object(am, "_ssh_settings",
-                                                          lambda _t, key=key: ("me", [key])):
+                                                          lambda _t, key=key:
+                                                          ({"user": "me"}, [key])):
                 self.assertIn("name the key file", self.guided(["me"])[0])
         self.assertIn("could not be created", self.guided(["me", "y"], keygen=1)[0])
 
     def test_link_stops_when_ssh_settings_are_unclear(self):
         def by_command(command):              # Match host mini command *agent-msg*
-            return "user %s\n" % ("build" if "agent-msg" in command[-1] else "admin")
+            return "hostname mini\nport 22\nuser %s\n" % ("build" if "agent-msg" in command[-1] else "admin")
         self.mode("denied")
-        for settings in (by_command, lambda _command: ""):
+        same = "hostname mini\nport 22\nuser me\n"
+        for settings in (by_command, lambda _command: "", lambda _command: same + "user a;b\n",
+                         lambda command: (same, int("agent-msg" in command[-1]))):
             result, ran, _ = self.guided([], settings=settings)
             self.assertIn("could not be read or depend on", result)
             self.assertEqual(ran, [])

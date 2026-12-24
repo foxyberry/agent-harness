@@ -1033,29 +1033,30 @@ def _agreed(question):
 
 
 def _ssh_settings(target):
-    """What SSH would use for this machine: its account name and key files, in order. Settings can
-    depend on the command (`Match command`); then the key would be copied for another login than
-    the one that is used later, so that is left to the user."""
+    """Where SSH would log in on this machine's settings, as {user, hostname, port}, and its key
+    files in order. Settings can depend on the command (`Match command`); then the key would be
+    copied for another login than the one that is used later, so that is left to the user."""
     found = []
     for command in ([_REMOTE + "hello"], []):
         r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), "--", target, *command],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
         pairs = [line.partition(" ")[::2] for line in r.stdout.splitlines()]
-        found.append([(k, v) for k, v in pairs
-                      if k in ("user", "hostname", "port", "proxyjump", "proxycommand",
-                               "identityfile")])
-    account = dict(found[0]).get("user")
-    if r.returncode or not account or found[0] != found[1]:
+        found.append(not r.returncode and
+                     [(k, v) for k, v in pairs if k in ("user", "hostname", "port", "proxyjump",
+                                                        "proxycommand", "identityfile")])
+    login = {k: v for k, v in found[0] or [] if k in ("user", "hostname", "port")}
+    if (found[0] != found[1] or len(login) != 3
+            or not all(re.match(r"^[\w.:%@+-]+$", v) for v in login.values())):
         raise MsgError("not linked: your SSH settings for %s could not be read or depend on the "
                        "command. Set up the login without a password yourself, then run this again."
                        % target)
-    return account, [os.path.expanduser(v) for k, v in found[0] if k == "identityfile"]
+    return login, [os.path.expanduser(v) for k, v in found[0] if k == "identityfile"]
 
 
 def _with_account(target):
     """Ask for the account on the other machine. SSH would silently use the name from here, and
     a wrong one looks just like a wrong password."""
-    usual = _ssh_settings(target)[0]
+    usual = _ssh_settings(target)[0]["user"]
     account = _ask("Account name on %s (run `whoami` there to see it)" % target, usual)
     return target if account == usual else "%s@%s" % (account, target)
 
@@ -1073,7 +1074,7 @@ def _accept_host_key(target):
 
 def _allow_login(target):
     """Copy one key, named to the user, and never others that an SSH agent may hold."""
-    files = _ssh_settings(target)[1]
+    login, files = _ssh_settings(target)
     # Only plain paths: SSH fills in signs such as %h itself, and `none` means no file at all.
     special = [f for f in files if not re.match(r"^/[\w./@+-]+$", f)]
     if special:
@@ -1098,9 +1099,12 @@ def _allow_login(target):
     if not _agreed("\nCopy the public key %s.pub to %s, so that no password is needed?"
                    % (key, target)):
         return False
-    print("SSH now asks for the password of that account on the other machine, not of this one.",
-          flush=True)
-    return subprocess.run(["ssh-copy-id", "-i", key + ".pub", target]).returncode == 0
+    print("SSH now asks for the password of the account %s on the other machine, not of this one. If "
+          "your key has a passphrase, it may ask for that first." % login["user"], flush=True)
+    # Said explicitly, because the settings could name another login for the commands it runs.
+    exactly = _options(("User=" + login["user"], "HostName=" + login["hostname"],
+                        "Port=" + login["port"]))
+    return subprocess.run(["ssh-copy-id", "-i", key + ".pub", *exactly, target]).returncode == 0
 
 
 def connect(target, name=None):
