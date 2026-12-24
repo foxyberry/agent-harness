@@ -217,7 +217,7 @@ class RemoteTest(TwoMachines):
     def test_old_messages_are_removed_on_both_machines(self):
         self.codex(self.there, "codex-app", self.b)
         am.link("mini")
-        old = time.time() - 15 * 86400
+        old = time.time() - 29 * 86400
         paths = []
         for home in (self.here, self.there):
             with self.at(home):
@@ -496,7 +496,7 @@ class OneWayAnswerTest(TwoMachines):
     def test_late_answer_to_an_old_question(self):
         mid = self.ask()
         late = self.answer(mid)["id"]
-        for days, expected in ((20, True), (40, False)):
+        for days, expected in ((27, True), (29, False)):
             old = time.time() - days * 86400
             os.utime(am._log_path(mid), (old, old))
             am.prune()
@@ -541,6 +541,38 @@ class OneWayAnswerTest(TwoMachines):
         am.fetch_now()
         self.assertEqual(self.texts(), ["answer"])
 
+    def test_interrupted_question_is_still_asked_about(self):
+        real = am._ssh
+
+        def ssh(*args, **kw):
+            real(*args, **kw)
+            raise KeyboardInterrupt           # the session is closed before the result is here
+        with mock.patch.object(am, "_ssh", ssh), self.assertRaises(KeyboardInterrupt):
+            self.ask()
+        self.answer(self.log()[0]["id"])
+        am.fetch_now()
+        self.assertEqual(self.texts(), ["answer"])
+
+    def test_nothing_is_expected_from_a_machine_that_got_nothing_or_answers_directly(self):
+        self.mode("down")
+        with self.assertRaises(am.MsgError):
+            self.ask()
+        self.assertEqual(am._expected(), [])
+        self.mode("ok")
+        real = am._ssh
+        with mock.patch.object(am, "_ssh", lambda *a, **k: dict(real(*a, **k), holds=False)):
+            self.ask()
+        self.assertEqual(am._expected(), [])
+
+    def test_a_question_can_be_answered_as_long_as_its_machine_accepts_that(self):
+        self.assertLessEqual(2 * am.HOLD_DAYS, am.LOG_DAYS)
+        mid = self.ask()
+        with self.at(self.there):
+            path = am._log_path(mid)
+            am._write(path, dict(am._read(path), ts=time.time() - 15 * 86400))
+        with self.assertRaisesRegex(am.MsgError, "older than 14 days"):
+            self.answer(mid)
+
     def test_follow_up_reaches_the_session_that_was_cleared_there(self):
         with self.at(self.there):
             old = am.register_claude("claude-old", self.b, os.getpid(), starting=True)
@@ -552,6 +584,9 @@ class OneWayAnswerTest(TwoMachines):
             again = am.register_claude("claude-old", self.b, os.getppid(), starting=True)
         self.fetch()
         got = am.take(self.asker)[0]
+        with self.at(self.there):             # both records live equally long
+            for m in self.log():
+                os.utime(am._log_path(m["id"]), (time.time() - 27 * 86400,) * 2)
         am.send(None, "and now?", me=self.asker, reply_to=got["id"], rows=[])
         with self.at(self.there):
             self.assertEqual([[m["text"] for m in am.take(s)] for s in (again, new)],

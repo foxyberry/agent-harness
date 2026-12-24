@@ -58,7 +58,7 @@ Answers come back by themselves, even when the other machine cannot reach this o
 laptop that accepts no SSH. The other machine keeps the answer, and this one fetches it over its own
 connection while a Claude or Codex session is open here. That goes on for 24 hours after the last
 message. An answer written later than that arrives when you start another session here. An answer
-that was not fetched is removed at the next cleaning after 14 days.
+that nobody fetched for 14 days is removed.
 
 Run `link` on the other machine too only if agents there should start conversations with this one.
 Answers also need that way back while one of the two agents still runs with a plugin older than
@@ -97,10 +97,10 @@ first about anything destructive or outside the project.
 - **Only your own user can send.** The folder `~/.agent-harness/messages` is closed to other users.
   On another machine, whoever can log in to your account over SSH can send.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
-  conversation logs of both tools. The folder is cleaned when a message is sent, or arrives
-  from another machine: records older than 14 days are removed, and questions to another
-  machine and their answers after 28 days, because an answer can come late. A message that nobody
-  has read stays. A message can be answered by its id as long as its record exists.
+  conversation logs of both tools. Sending a message, or receiving one from
+  another machine, also removes records older than 28 days. A message that waits unread in the
+  mailbox of a Claude session or a named tool stays. A message can be answered by its id as long as
+  its record exists; a question from another machine for 14 days.
 
 ## Limits
 

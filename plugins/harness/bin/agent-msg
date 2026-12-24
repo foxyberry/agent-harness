@@ -42,7 +42,9 @@ VERSION = 2                # of this script; the shared copy in ~/.agent-harness
 MAX_TEXT = 8000            # characters in one message
 MAX_HOPS = 12              # replies in one chain before a person has to step in
 MAX_PER_HOUR = 30          # messages from one session to another
-LOG_DAYS = 14              # how long delivered messages stay readable
+LOG_DAYS = 28              # how long records of messages are kept
+HOLD_DAYS = 14             # to write an answer for another machine, and again to fetch it: both
+                           # together must fit in LOG_DAYS, or its question is gone by then
 RETRY_DAYS = 7             # well below LOG_DAYS: the log is what stops a second delivery
 CODEX_ACTIVE_HOURS = 2     # a Codex session used this recently counts as in use
 CODEX_SEEN_DAYS = 7        # older Codex sessions are not offered
@@ -601,27 +603,17 @@ def _set_status(mid, status, **extra):
 
 
 def prune(now=None):
-    cutoff = (now or time.time()) - LOG_DAYS * 86400
-    folders = [_dir(sub) for sub in ("log", "locks", "incoming", "fetch")]
-    folders += [_dir("outbox", node) for node in os.listdir(_dir("outbox"))]
-    for folder in folders:
+    now = now or time.time()
+    folders = [(_dir(sub), LOG_DAYS) for sub in ("log", "locks", "incoming", "fetch")]
+    folders += [(_dir("outbox", node), HOLD_DAYS) for node in os.listdir(_dir("outbox"))]
+    for folder, days in folders:
         for name in os.listdir(folder):
             if name.endswith(".lock"):       # held for as long as a process lives
                 continue
             path = os.path.join(folder, name)
             with contextlib.suppress(OSError):
-                changed = os.path.getmtime(path)
-                if changed < cutoff and (changed < cutoff - LOG_DAYS * 86400
-                                         or not _needed_longer(_read(path))):
+                if os.path.getmtime(path) < now - days * 86400:
                     os.unlink(path)
-
-
-def _needed_longer(record):
-    """An answer from another machine is checked against its question and against the answers
-    fetched before. It can be written, and then wait to be fetched, for LOG_DAYS each. For as
-    long, `until` says which machine to ask. A record that cannot be read now may be one of
-    these."""
-    return not record or any(record.get(k) for k in ("remote_node", "fetched", "until"))
 
 
 def _who(s):
@@ -1043,6 +1035,11 @@ def _push(msg, certain=True):
     request = {"id": msg["id"], "from": dict(msg["from"], node=_node()), "spec": msg["spec"],
                "text": msg["text"], "hop": msg["hop"], "reply_to": msg["reply_to"],
                "origin": msg["origin"], "node": msg["remote_node"], "collects": True}
+    # Before sending: if this process ends meanwhile, the answer is still asked for.
+    node = msg["remote_node"]
+    expected = node in _expected() or bool(msg["from"].get("one_way"))
+    if not msg["from"].get("one_way"):
+        _expect_answers(node)
     try:
         try:
             answer = _ssh(msg["remote"], "deliver", request)
@@ -1054,13 +1051,13 @@ def _push(msg, certain=True):
     except MsgError as e:
         certain = certain and isinstance(e, Unreachable)
         _set_status(msg["id"], "failed" if certain else "unknown")
-        if not certain and not msg["from"].get("one_way"):
-            _expect_answers(msg["remote_node"])
+        if certain and not expected:
+            _expect_nothing(node)
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
-    if answer.get("holds") and not msg["from"].get("one_way"):
-        _expect_answers(msg["remote_node"])
+    if not answer.get("holds") and not expected:         # an older version answers directly
+        _expect_nothing(node)
     target = dict(answer["to"], host=msg["to"]["host"])
     # `to.id` stays as it was: the hourly limit counts messages by it.
     _set_status(msg["id"], answer["status"], delivered_to=target)
@@ -1091,6 +1088,9 @@ def retry(mid):
 
 def _hold(original, text, me, hop):
     """Keep an answer until the machine that asked fetches it."""
+    if time.time() - original["ts"] > HOLD_DAYS * 86400:
+        raise MsgError("this question is older than %d days, so its machine may not accept an "
+                       "answer any more. Nothing was sent." % HOLD_DAYS)
     node = _safe_id(original["from"]["node"])
     target = dict(original["from"])
     msg = {"id": secrets.token_hex(6), "from": _brief(me), "to": target, "text": text,
@@ -1130,6 +1130,11 @@ def _input_closed():
 def _expect_answers(node):
     _write(os.path.join(_dir("fetch"), _safe_id(node) + ".json"),
            {"node": node, "until": time.time() + FETCH_HOURS * 3600})
+
+
+def _expect_nothing(node):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(_dir("fetch"), _safe_id(node) + ".json"))
 
 
 @contextlib.contextmanager
