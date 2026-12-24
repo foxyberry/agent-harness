@@ -372,7 +372,7 @@ class OneWayAnswerTest(TwoMachines):
         return am._hosts()["mini"]["node"]
 
     def fetch(self):
-        am._fetch(self.other(), self.checked, set(), threading.Event(), once=True)
+        am._fetch(self.other(), self.checked, am._Children(), threading.Event(), once=True)
         am._hand_incoming({})
 
     def texts(self):
@@ -435,10 +435,29 @@ class OneWayAnswerTest(TwoMachines):
 
     def test_crash_between_storing_and_handing_over(self):
         self.answer(self.ask())
-        am._fetch(self.other(), {}, set(), threading.Event(), once=True)
+        am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
         self.assertEqual((self.texts(), self.held()), ([], []))
         am._hand_incoming({})                         # what the next session does
         self.assertEqual(self.texts(), ["answer"])
+
+    def test_crash_while_handing_over(self):
+        for step in ("before", "after"):
+            with self.subTest(step=step):
+                self.answer(self.ask(), step)
+                am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+                real = am._to_mailbox
+
+                def crash(msg):
+                    if step == "after":
+                        real(msg)
+                    raise KeyboardInterrupt
+                with mock.patch.object(am, "_to_mailbox", crash), \
+                        self.assertRaises(KeyboardInterrupt):
+                    am._hand_incoming({})
+                am._hand_incoming({})
+                self.assertEqual(self.texts(), [step])
+                am._hand_incoming({})
+                self.assertEqual(self.texts(), [])
 
     def test_answer_waits_until_an_ended_session_is_resumed(self):
         self.answer(self.ask())
@@ -459,6 +478,39 @@ class OneWayAnswerTest(TwoMachines):
         new = am.register_claude("claude-new", self.a, pid, starting=True)
         self.fetch()
         self.assertEqual([m["text"] for m in am.take(new)], ["answer"])
+
+    def test_answer_goes_to_the_cleared_session_even_if_the_old_one_is_resumed(self):
+        old = am.register_claude("claude-old", self.a, os.getpid(), starting=True)
+        self.answer(am.send("codex@mini", "question", me=old, rows=[])[0]["id"])
+        am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+        new = am.register_claude("claude-new", self.a, os.getpid(), starting=True)
+        again = am.register_claude("claude-old", self.a, os.getppid(), starting=True)
+        am._hand_incoming({})
+        self.assertEqual([len(am.take(s)) for s in (again, new)], [0, 1])
+
+    def test_late_answer_to_an_old_question(self):
+        mid = self.ask()
+        late = self.answer(mid)["id"]
+        for days, expected in ((20, True), (40, False)):
+            old = time.time() - days * 86400
+            os.utime(am._log_path(mid), (old, old))
+            am.prune()
+            self.assertEqual(os.path.exists(am._log_path(mid)), expected)
+        self.fetch()                          # nothing is known about the question any more
+        self.assertEqual(self.held(), [])
+        with self.at(self.there):
+            self.assertEqual(am._read(am._log_path(late))["status"], "undelivered")
+
+    def test_retry_after_the_other_machine_was_updated(self):
+        self.mode("lost")
+        with self.assertRaises(am.MsgError):
+            self.ask()
+        mid = self.log()[0]["id"]
+        with self.at(self.there):             # the older version did not store this
+            am._write(am._log_path(mid), dict(am._read(am._log_path(mid)), collects=False))
+        self.mode("ok")
+        am.retry(mid)
+        self.assertEqual(self.answer(mid)["status"], "held")
 
     def test_only_answers_to_own_questions_are_accepted(self):
         mid = self.ask()
@@ -493,6 +545,24 @@ class OneWayAnswerTest(TwoMachines):
             off.unlink()
             self.assertEqual((self.texts(), self.held()), ([], ["answer"]))
 
+    def test_switched_off_before_handing_over(self):
+        self.answer(self.ask())
+        am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+        off = self.here / ".agent-harness/messages/off"
+        off.write_text("")
+        am.fetch_now()
+        self.assertEqual(self.texts(), [])
+        off.unlink()
+        am.fetch_now()
+        self.assertEqual(self.texts(), ["answer"])
+
+    def test_a_connection_started_during_shutdown_is_stopped(self):
+        children = am._Children()
+        children.stop(close=True)
+        result = am._run_waiting([sys.executable, "-c", "import sys; sys.stdin.read()"], "x\n",
+                                 30, children)
+        self.assertEqual(result.returncode, -9)
+
     def test_switched_off_during_a_wait_leaves_the_answer_there(self):
         self.answer(self.ask())
         real = am._ssh
@@ -511,16 +581,16 @@ class OneWayAnswerTest(TwoMachines):
                   {"node": self.other(), "until": time.time() - 60})
         self.mode("down")
         stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]), wait=mock.Mock())
-        am._fetch(self.other(), self.checked, set(), stop)       # asleep or offline: not done yet
+        am._fetch(self.other(), self.checked, am._Children(), stop)       # asleep or offline: not done yet
         self.assertEqual((stop.wait.call_count, self.checked), (2, {}))
         self.mode("ok")
         self.fetch()
         self.assertEqual(self.texts(), ["answer"])
         am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
                   {"node": self.other(), "until": time.time() - 60})
-        am._fetch(self.other(), self.checked, set(), threading.Event())
+        am._fetch(self.other(), self.checked, am._Children(), threading.Event())
         with mock.patch.object(am, "_ssh", side_effect=AssertionError("asked again")):
-            am._fetch(self.other(), self.checked, set(), threading.Event())
+            am._fetch(self.other(), self.checked, am._Children(), threading.Event())
 
     def test_one_process_at_a_time_fetches(self):
         with am._only_one(self.other()) as first, am._only_one(self.other()) as second:

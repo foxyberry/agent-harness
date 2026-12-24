@@ -57,10 +57,12 @@ Now "ask codex on mini to run the tests" works, and so does
 Answers come back by themselves, even when the other machine cannot reach this one, such as a
 laptop that accepts no SSH. The other machine keeps the answer, and this one fetches it over its own
 connection while a Claude or Codex session is open here. That goes on for 24 hours after the last
-message. A later answer arrives when you start a new session, up to 14 days.
+message. An answer written later than that arrives when you start another session here. After 14 days
+an answer that was not fetched is removed.
 
 Run `link` on the other machine too only if agents there should start conversations with this one.
-If one of the two machines has a plugin older than 0.19.0, answers also need that way back.
+Answers also need that way back while one of the two agents still runs with a plugin older than
+0.19.0; update both machines and start new sessions.
 
 The two folders are recognized as one project by the address of their git remote `origin`. If a
 project has none, name the session instead: take its id from `agent-msg peers mini` and send to
@@ -121,7 +123,7 @@ The last two stop two agents from talking to each other without end.
 |---|---|
 | The other session is not in `peers` | Start a new session there. A Claude session opened before the plugin was installed cannot receive. |
 | Codex got the message but cannot answer | It was opened before the plugin was installed, so it has no messaging tools. Start a new Codex session. |
-| `[held]` for an answer to another machine | It is fetched as soon as a session is open on that machine. |
+| `[held]` for an answer to another machine | That machine fetches it while a session is open there. More than 24 hours after the last message, start a new session there. |
 | `[waiting]` for a Claude session | It is read when the current step ends. |
 | A Codex session is listed as `waits for an approval` | Answer the question in its window. If no window shows it, run `codex resume <id>`. |
 | Messages are switched off | `agent-msg on` |

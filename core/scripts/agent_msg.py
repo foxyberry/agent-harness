@@ -609,7 +609,11 @@ def prune(now=None):
                 continue
             path = os.path.join(folder, name)
             with contextlib.suppress(OSError):
-                if os.path.getmtime(path) < cutoff:
+                changed = os.path.getmtime(path)
+                # An answer from another machine is checked against its question. It can be
+                # written, and then wait to be fetched, for LOG_DAYS each.
+                if changed < cutoff and not (changed > cutoff - LOG_DAYS * 86400
+                                             and (_read(path) or {}).get("remote_node")):
                     os.unlink(path)
 
 
@@ -674,8 +678,10 @@ def _to_codex(msg):
 
 def _to_mailbox(msg):
     """Put a message where its recipient looks now, even if `/clear` changed the id meanwhile."""
-    sid = msg["to"]["id"]
     with _lock("sessions"):
+        if msg.get("fetched"):       # `/clear` moves the question, also while its answer waits
+            msg["to"]["id"] = _read(_log_path(msg["reply_to"]))["from"]["id"]
+        sid = msg["to"]["id"]
         rows = _read_all(_dir("sessions"))
         rows = [s for s in rows if s["id"] == sid] or [s for s in rows if sid in _ids(s)]
         if rows:
@@ -885,6 +891,28 @@ class Unreachable(MsgError):
     """The other machine was certainly not reached, so nothing was delivered."""
 
 
+class _Children:
+    """Processes that another thread can stop, including one that is just being started."""
+    def __init__(self):
+        self._lock, self._running, self._closed = threading.Lock(), set(), False
+
+    def add(self, process):
+        with self._lock:
+            self._running.add(process)
+            if self._closed:
+                process.kill()
+
+    def remove(self, process):
+        with self._lock:
+            self._running.discard(process)
+
+    def stop(self, close=False):
+        with self._lock:
+            self._closed = self._closed or close
+            for process in self._running:
+                process.kill()
+
+
 def _run_waiting(command, text, timeout, children):
     """Like `subprocess.run`, for a command that waits. Its input stays open: that the input
     ends is how the other machine notices that nobody waits any more, even after a crash here.
@@ -906,7 +934,7 @@ def _run_waiting(command, text, timeout, children):
             timer.cancel()
             process.kill()
             process.wait()
-            children.discard(process)
+            children.remove(process)
             with contextlib.suppress(OSError):
                 process.stdin.close()
             process.stdout.close()
@@ -1067,10 +1095,11 @@ def _wait_for_answers(request, closed):
     """The other side of `_fetch`: wait until there is an answer for that machine."""
     node = _safe_id(request["from_node"])
     folder = _dir("outbox", node)
-    for mid in request.get("done") or []:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(os.path.join(folder, _safe_id(mid) + ".json"))
-            _set_status(mid, "delivered")
+    for status, key in (("delivered", "done"), ("undelivered", "refused")):
+        for mid in request.get(key) or []:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(folder, _safe_id(mid) + ".json"))
+                _set_status(mid, status)
     end = time.monotonic() + min(float(request.get("wait") or 0), FETCH_WAIT)
     while True:
         _require_enabled()
@@ -1105,20 +1134,33 @@ def _only_one(name):
 
 def _receive(node, answer):
     """Store a fetched answer. Where it goes is taken from the question in our own records, so
-    another machine can only answer what it was asked."""
+    another machine can only answer what it was asked. False when it is refused."""
     mid = _safe_id(answer["id"])
     question = _read(_log_path(str(answer.get("reply_to"))))
     text = str(answer.get("text") or "")
     if (not question or question.get("remote_node") != node or not text
-            or len(text) > MAX_TEXT or _read(_log_path(mid))):
-        return
+            or len(text) > MAX_TEXT):
+        return False
+    if _read(_log_path(mid)):
+        return True                          # a repeat
     sender = answer["from"]
     _write(os.path.join(_dir("incoming"), mid + ".json"),
            {"id": mid, "from": {"id": _safe_id(sender["id"]), "tool": str(sender["tool"]),
                                 "project": "", "node": node},
             "to": _brief(question["from"]), "text": text, "ts": time.time(),
-            "hop": int(answer.get("hop") or 0), "reply_to": question["id"]})
+            "hop": int(answer.get("hop") or 0), "reply_to": question["id"], "fetched": True})
     _expect_answers(node)
+    return True
+
+
+def _interrupted(mid):
+    """Did an earlier attempt stop before the message was in a mailbox? Only asked by the one
+    process that hands over, so no attempt is running."""
+    if (_read(_log_path(mid)) or {}).get("status") != "sending":
+        return False
+    with _lock("sessions"):
+        return not any(os.path.exists(os.path.join(_dir(box, owner), mid + ".json"))
+                       for box in ("mail", "handed") for owner in os.listdir(_dir(box)))
 
 
 def _hand_incoming(later):
@@ -1126,8 +1168,12 @@ def _hand_incoming(later):
     that it is resumed; `later` keeps this process from trying it all the time."""
     with _only_one("incoming") as mine:
         for msg in _read_all(_dir("incoming")) if mine else []:
+            if not enabled():
+                return
             if later.get(msg["id"], 0) > time.monotonic():
                 continue
+            if msg["to"]["tool"] != "codex" and _interrupted(msg["id"]):
+                _set_status(msg["id"], "failed")         # certain, so it may be repeated
             try:
                 if deliver(msg) == "unknown":
                     _set_status(msg["id"], "unknown")
@@ -1145,17 +1191,18 @@ def _fetch(node, checked, children, stop, once=False):
     this machine slept is not left behind. `checked` starts empty in each process: a new session
     looks once, too."""
     with _only_one(node) as mine:
-        done, pause = [], FETCH_BACKOFF[0]
+        done, refused, pause = [], [], FETCH_BACKOFF[0]
         while mine and enabled() and not stop.is_set():
             name = _host_of_node(node)
             until = (_read(os.path.join(_dir("fetch"), node + ".json")) or {}).get("until", 0)
             now = time.time()
-            if not name or (until <= now and checked.get(node, 0) >= until and not done):
+            if not name or (until <= now and checked.get(node, 0) >= until and not done + refused):
                 return
             wait = 0 if once or until <= now else FETCH_WAIT
             try:
                 answers = _ssh(_host(name)["ssh"], "collect",
-                               {"node": node, "from_node": _node(), "done": done, "wait": wait},
+                               {"node": node, "from_node": _node(), "done": done,
+                                "refused": refused, "wait": wait},
                                wait=wait, children=children)["messages"]
             except MsgError:
                 if once:
@@ -1165,11 +1212,13 @@ def _fetch(node, checked, children, stop, once=False):
                 continue
             if not enabled():                # switched off meanwhile: it stays over there
                 return
-            done, pause = [], FETCH_BACKOFF[0]
+            done, refused, pause = [], [], FETCH_BACKOFF[0]
             for answer in answers:
-                with contextlib.suppress(MsgError, KeyError, TypeError, ValueError):
-                    _receive(node, answer)
-                done.append(answer["id"])
+                try:
+                    stored = _receive(node, answer)
+                except (MsgError, KeyError, TypeError, ValueError):
+                    stored = False
+                (done if stored else refused).append(answer["id"])
             if not answers:
                 checked[node] = now
                 if once:
@@ -1180,15 +1229,14 @@ def _expected():
     return [m["node"] for m in _read_all(_dir("fetch"))]
 
 
-def watch(stop):
+def watch(stop, children):
     """Runs next to the tools of an agent session and ends with it. Of all sessions on this
     machine, one at a time waits for each other machine."""
-    threads, checked, children, later = {}, {}, set(), {}
+    threads, checked, later = {}, {}, {}
     while not stop.wait(FETCH_TICK):
         try:
             if not enabled():
-                for child in list(children):
-                    child.kill()
+                children.stop()
                 continue
             for node in _expected():
                 if node not in threads or not threads[node].is_alive():
@@ -1198,14 +1246,12 @@ def watch(stop):
             _hand_incoming(later)
         except Exception:                    # the next round tries again
             continue
-    for child in list(children):
-        child.kill()
 
 
 def fetch_now():
     """For a tool that looks into its mailbox itself."""
     for node in _expected() if enabled() else []:
-        _fetch(node, {}, set(), threading.Event(), once=True)
+        _fetch(node, {}, _Children(), threading.Event(), once=True)
     _hand_incoming({})
 
 
@@ -1231,7 +1277,11 @@ def _remote_operation(operation, request, closed=lambda: False):
     prune()
     known = _read(_log_path(request["id"]))
     if known:                                # a repeat: report it, choose nobody again
-        return {"to": _brief(known["to"]), "status": deliver(known), "holds": True}
+        if request.get("collects") and not known.get("collects"):
+            known["collects"] = True         # this plugin was updated since the first attempt
+            _set_status(known["id"], known["status"], collects=True)
+        return {"to": _brief(known["to"]), "status": deliver(known),
+                "holds": bool(known.get("collects"))}
     text = str(request.get("text") or "")
     if not text or len(text) > MAX_TEXT:
         raise MsgError("the message is empty or too long")
@@ -1339,8 +1389,8 @@ def _sent_text(msg, target):
     title = ', "%s"' % " ".join(target["title"].split())[:60] if target.get("title") else ""
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "held":
-        text += ("\nThe other machine fetches it by itself, within seconds while a Claude or "
-                 "Codex session with this plugin is open there.")
+        text += ("\nThe other machine fetches it by itself: within seconds while a Claude or "
+                 "Codex session is open there, otherwise when one is started.")
     elif msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
     elif target.get("blocked"):
@@ -1497,13 +1547,14 @@ def cmd_status(args):
 
 
 def cmd_mcp(_args):
-    stop = threading.Event()
-    watcher = threading.Thread(target=watch, args=(stop,), daemon=True)
+    stop, children = threading.Event(), _Children()
+    watcher = threading.Thread(target=watch, args=(stop, children), daemon=True)
     watcher.start()
     try:
         serve()
     finally:
         stop.set()
+        children.stop(close=True)
         watcher.join(3)
 
 
