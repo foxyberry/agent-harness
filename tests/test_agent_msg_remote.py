@@ -419,8 +419,7 @@ class OneWayAnswerTest(TwoMachines):
         self.fetch()
         self.assertEqual((self.texts(), self.held()), (["answer"], []))
 
-    def test_lost_confirmation_does_not_repeat_the_answer(self):
-        self.answer(self.ask())
+    def fetch_without_confirming(self):
         real = am._ssh
 
         def ssh(target, operation, request, **kw):
@@ -429,6 +428,10 @@ class OneWayAnswerTest(TwoMachines):
             return real(target, operation, request, **kw)
         with mock.patch.object(am, "_ssh", ssh):
             self.fetch()
+
+    def test_lost_confirmation_does_not_repeat_the_answer(self):
+        self.answer(self.ask())
+        self.fetch_without_confirming()
         self.assertEqual((self.texts(), self.held()), (["answer"], ["answer"]))
         self.fetch()                                  # it is offered again and only confirmed
         self.assertEqual((self.texts(), self.held()), ([], []))
@@ -484,6 +487,8 @@ class OneWayAnswerTest(TwoMachines):
         self.answer(am.send("codex@mini", "question", me=old, rows=[])[0]["id"])
         am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
         new = am.register_claude("claude-new", self.a, os.getpid(), starting=True)
+        for m in am._read_all(am._dir("log")):       # the question may be gone by then
+            os.unlink(am._log_path(m["id"]))
         again = am.register_claude("claude-old", self.a, os.getppid(), starting=True)
         am._hand_incoming({})
         self.assertEqual([len(am.take(s)) for s in (again, new)], [0, 1])
@@ -513,6 +518,25 @@ class OneWayAnswerTest(TwoMachines):
         self.answer(self.ask(), "two")
         self.fetch()
         self.assertEqual(sorted(self.texts()), ["one", "two"])
+
+    def test_long_offline_after_a_lost_confirmation(self):
+        self.answer(self.ask())
+        self.fetch_without_confirming()
+        self.assertEqual(self.texts(), ["answer"])
+        old = time.time() - 15 * 86400
+        for m in self.log():
+            os.utime(am._log_path(m["id"]), (old, old))
+        am.prune()
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), ([], []))
+
+    def test_cleaning_keeps_a_question_that_cannot_be_read_now(self):
+        mid = self.ask()
+        path, old = am._log_path(mid), time.time() - 15 * 86400
+        os.utime(path, (old, old))
+        os.chmod(path, 0)
+        am.prune()
+        self.assertTrue(os.path.exists(path))
 
     def test_question_that_cannot_be_read_now_refuses_nothing(self):
         mid = self.ask()

@@ -276,14 +276,15 @@ def register_claude(session_id, cwd, pid, starting=True):
 
 
 def _readdress(old, new):
-    """Move the message history along with a cleared session. Whoever holds the history can
-    answer it, even after the old id is resumed somewhere else."""
-    for m in _read_all(_dir("log")):
-        if old in (m["to"]["id"], m["from"]["id"]):
-            for side in ("to", "from"):
-                if m[side]["id"] == old:
-                    m[side]["id"] = new
-            _write(_log_path(m["id"]), m)
+    """Move the message history, and answers not handed over yet, along with a cleared session.
+    Whoever holds the history can answer it, even after the old id is resumed somewhere else."""
+    for folder in (_dir("log"), _dir("incoming")):
+        for m in _read_all(folder):
+            if old in (m["to"]["id"], m["from"]["id"]):
+                for side in ("to", "from"):
+                    if m[side]["id"] == old:
+                        m[side]["id"] = new
+                _write(os.path.join(folder, _safe_id(m["id"]) + ".json"), m)
 
 
 def join(name):
@@ -610,11 +611,16 @@ def prune(now=None):
             path = os.path.join(folder, name)
             with contextlib.suppress(OSError):
                 changed = os.path.getmtime(path)
-                # An answer from another machine is checked against its question. It can be
-                # written, and then wait to be fetched, for LOG_DAYS each.
-                if changed < cutoff and not (changed > cutoff - LOG_DAYS * 86400
-                                             and (_read(path) or {}).get("remote_node")):
+                if changed < cutoff and (changed < cutoff - LOG_DAYS * 86400
+                                         or not _needed_longer(_read(path))):
                     os.unlink(path)
+
+
+def _needed_longer(record):
+    """An answer from another machine is checked against its question and against the answers
+    fetched before. It can be written, and then wait to be fetched, for LOG_DAYS each. A record
+    that cannot be read now may be one of these."""
+    return not record or bool(record.get("remote_node") or record.get("fetched"))
 
 
 def _who(s):
@@ -679,10 +685,11 @@ def _to_codex(msg):
 def _to_mailbox(msg):
     """Put a message where its recipient looks now, even if `/clear` changed the id meanwhile."""
     with _lock("sessions"):
-        if msg.get("fetched"):       # `/clear` moves the question, also while its answer waits
-            question = _read(_log_path(msg["reply_to"]))
-            if question:             # removed by now: the session known so far
-                msg["to"]["id"] = question["from"]["id"]
+        if msg.get("fetched"):       # `/clear` may have moved it since the caller read it
+            current = _read(os.path.join(_dir("incoming"), msg["id"] + ".json"))
+            if not current:
+                raise OSError("cannot read the answer")
+            msg["to"]["id"] = current["to"]["id"]
         sid = msg["to"]["id"]
         rows = _read_all(_dir("sessions"))
         rows = [s for s in rows if s["id"] == sid] or [s for s in rows if sid in _ids(s)]
@@ -1142,21 +1149,22 @@ def _receive(node, answer):
     that cannot be told now."""
     mid = _safe_id(answer["id"])
     path = _log_path(str(answer.get("reply_to")))
-    question = _read(path)
-    if question is None and os.path.exists(path):
-        raise OSError("cannot read the question")
     text = str(answer.get("text") or "")
-    if (not question or question.get("remote_node") != node or not text
-            or len(text) > MAX_TEXT):
-        return False
-    if _read(_log_path(mid)):
-        return True                          # a repeat
-    sender = answer["from"]
-    _write(os.path.join(_dir("incoming"), mid + ".json"),
-           {"id": mid, "from": {"id": _safe_id(sender["id"]), "tool": str(sender["tool"]),
-                                "project": "", "node": node},
-            "to": _brief(question["from"]), "text": text, "ts": time.time(),
-            "hop": int(answer.get("hop") or 0), "reply_to": question["id"], "fetched": True})
+    sender = {"id": _safe_id(answer["from"]["id"]), "tool": str(answer["from"]["tool"]),
+              "project": "", "node": node}
+    with _lock("sessions"):                  # `/clear` moves the question and the answer
+        question = _read(path)
+        if question is None and os.path.exists(path):
+            raise OSError("cannot read the question")
+        if (not question or question.get("remote_node") != node or not text
+                or len(text) > MAX_TEXT):
+            return False
+        if os.path.exists(_log_path(mid)):
+            return True                      # a repeat
+        _write(os.path.join(_dir("incoming"), mid + ".json"),
+               {"id": mid, "from": sender, "to": _brief(question["from"]), "text": text,
+                "ts": time.time(), "hop": int(answer.get("hop") or 0),
+                "reply_to": question["id"], "fetched": True})
     _expect_answers(node)
     return True
 

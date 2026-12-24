@@ -98,9 +98,9 @@ first about anything destructive or outside the project.
   On another machine, whoever can log in to your account over SSH can send.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
   conversation logs of both tools. The folder is cleaned when a message is sent, or arrives
-  from another machine: records older than 14 days are removed, and questions to another machine
-  after 28 days, because an answer can come late. A message that nobody has read stays,
-  but after 14 days it can no longer be answered by its id.
+  from another machine: records older than 14 days are removed, and questions to another
+  machine and their answers after 28 days, because an answer can come late. A message that nobody
+  has read stays, but after 14 days it can no longer be answered by its id.
 
 ## Limits
 
