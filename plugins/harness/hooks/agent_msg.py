@@ -1017,28 +1017,35 @@ def link(target, name=None):
 def _ask(question, default=""):
     try:
         return input("%s%s: " % (question, " [%s]" % default if default else "")).strip() or default
-    except EOFError:
-        return default
+    except (EOFError, KeyboardInterrupt):
+        raise MsgError("\nstopped, not linked")
 
 
 def _agreed(question):
-    return _ask(question + " (y/n)", "y").lower() in ("y", "yes")
+    return _ask(question + " (y/n)").lower() in ("y", "yes")
+
+
+def _ssh_settings(target):
+    """What SSH would use for this machine: its account name and key files, in order."""
+    r = subprocess.run(["ssh", "-G", "--", target], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    pairs = [line.partition(" ")[::2] for line in r.stdout.splitlines()]
+    return (next((v for k, v in pairs if k == "user"), ""),
+            [os.path.expanduser(v) for k, v in pairs if k == "identityfile"])
 
 
 def _with_account(target):
     """Ask for the account on the other machine. SSH would silently use the name from here, and
     a wrong one looks just like a wrong password."""
-    r = subprocess.run(["ssh", "-G", "--", target], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL)
-    usual = next((line[5:] for line in r.stdout.splitlines() if line.startswith("user ")), "")
+    usual = _ssh_settings(target)[0]
     account = _ask("Account name on %s (run `whoami` there to see it)" % target, usual)
     return target if account == usual else "%s@%s" % (account, target)
 
 
 def _accept_host_key(target):
-    print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. Compare it with what "
-          "this prints there:\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\nAnswer yes only "
-          "if they are the same.\n" % target, flush=True)
+    print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. To compare, run this "
+          "there:\n  for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done\nAnswer yes "
+          "only if one of its lines has the same fingerprint.\n" % target, flush=True)
     # The user answers SSH itself. Without a password: that comes with the next step.
     subprocess.run(["ssh", "-T", "-o", "StrictHostKeyChecking=ask", "-o", "VerifyHostKeyDNS=no",
                     "-o", "PreferredAuthentications=publickey", "-o", "RemoteCommand=none",
@@ -1047,25 +1054,38 @@ def _accept_host_key(target):
 
 
 def _allow_login(target):
-    folder = os.path.join(os.path.expanduser("~"), ".ssh")
-    names = os.listdir(folder) if os.path.isdir(folder) else []
-    if not any(n.startswith("id_") and n.endswith(".pub") for n in names):
-        if not _agreed("\nThis machine has no SSH key. Create one without a passphrase?"):
+    """Copy one key, named to the user, and never others that an SSH agent may hold."""
+    files = _ssh_settings(target)[1]
+    key = next((f for f in files if os.path.exists(f + ".pub")), "")
+    if not key:
+        usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
+        key = usual if usual in files or not files else files[0]
+        if os.path.exists(key):
+            raise MsgError("not linked: %s exists without its public part. Create that with: "
+                           "ssh-keygen -y -f %s > %s.pub" % (key, key, key))
+        if not _agreed("\nThere is no SSH key here. Create %s without a passphrase?" % key):
             return False
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f",
-                        os.path.join(folder, "id_ed25519")])
-    if not _agreed("\nCopy this machine's public key to %s, so that no password is needed?"
-                   % target):
+        os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+    if not _agreed("\nCopy the public key %s.pub to %s, so that no password is needed?"
+                   % (key, target)):
         return False
     print("SSH now asks for the password of that account on the other machine, not of this one.",
           flush=True)
-    return subprocess.run(["ssh-copy-id", target]).returncode == 0
+    return subprocess.run(["ssh-copy-id", "-i", key + ".pub", target]).returncode == 0
 
 
 def connect(target, name=None):
     """`link` for a person at a terminal: when SSH does not work yet, set it up together. SSH
     itself asks about the host key and the password; neither passes through here."""
+    try:
+        return _connect(target, name)
+    except FileNotFoundError as e:
+        raise MsgError("not linked: %s is not installed here. Install it, or set up SSH without a "
+                       "password yourself, and run this again." % e.filename)
+
+
+def _connect(target, name):
     asked, tried = "@" in target, set()
     while True:
         try:

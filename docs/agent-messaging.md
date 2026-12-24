@@ -72,7 +72,8 @@ project has none, name the session instead: take its id from `agent-msg peers mi
 `<id>@mini`. A port in the address is ignored, so two Git servers on one host name that both have
 a repository of the same owner and name count as one project.
 
-The harness never accepts an unknown machine for you, so an agent cannot do the first `link`. If a message did not get through, the error shows its id:
+`link` asks its questions only in a terminal. The harness never answers SSH's question about an
+unknown machine for you. If a message did not get through, the error shows its id:
 `agent-msg retry <id>` repeats it within 7 days, and it cannot arrive twice.
 
 ## Another tool
