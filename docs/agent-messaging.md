@@ -100,7 +100,7 @@ first about anything destructive or outside the project.
   conversation logs of both tools. The folder is cleaned when a message is sent, or arrives
   from another machine: records older than 14 days are removed, and questions to another
   machine and their answers after 28 days, because an answer can come late. A message that nobody
-  has read stays, but after 14 days it can no longer be answered by its id.
+  has read stays. A message can be answered by its id as long as its record exists.
 
 ## Limits
 

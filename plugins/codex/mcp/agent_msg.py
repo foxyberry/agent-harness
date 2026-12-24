@@ -618,9 +618,10 @@ def prune(now=None):
 
 def _needed_longer(record):
     """An answer from another machine is checked against its question and against the answers
-    fetched before. It can be written, and then wait to be fetched, for LOG_DAYS each. A record
-    that cannot be read now may be one of these."""
-    return not record or bool(record.get("remote_node") or record.get("fetched"))
+    fetched before. It can be written, and then wait to be fetched, for LOG_DAYS each. For as
+    long, `until` says which machine to ask. A record that cannot be read now may be one of
+    these."""
+    return not record or any(record.get(k) for k in ("remote_node", "fetched", "until"))
 
 
 def _who(s):
@@ -1321,10 +1322,14 @@ def _remote_operation(operation, request, closed=lambda: False):
         # One machine can have several clones of the repository.
         me["projects"] = {s["project"] for s in rows
                           if s.get("cwd") and project_origin(s["cwd"]) == origin}
-    target = resolve(str(request["spec"]), me, rows)
+    spec, reply_to = str(request["spec"]), str(request.get("reply_to") or "")
+    answered = _read(_log_path(reply_to)) if reply_to else None
+    if answered and me["node"] in (answered["to"].get("node"), answered.get("remote_node")):
+        spec = answered["from"]["id"]        # after `/clear` another session than it was then
+    target = resolve(spec, me, rows)
     msg = {"id": _safe_id(request["id"]), "from": _brief(me), "to": _brief(target), "text": text,
            "ts": time.time(), "hop": int(request.get("hop") or 0),
-           "reply_to": str(request.get("reply_to") or ""),
+           "reply_to": reply_to,
            "collects": bool(request.get("collects"))}
     _check_limits(me, target, msg["hop"])
     return {"to": dict(_brief(target), open=bool(target.get("open")),

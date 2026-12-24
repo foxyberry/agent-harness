@@ -530,6 +530,33 @@ class OneWayAnswerTest(TwoMachines):
         self.fetch()
         self.assertEqual((self.texts(), self.held()), ([], []))
 
+    def test_answer_written_late_is_still_asked_for(self):
+        mid = self.ask()
+        old = time.time() - 15 * 86400
+        for path in (am._log_path(mid), os.path.join(am._dir("fetch"), self.other() + ".json")):
+            os.utime(path, (old, old))
+        self.answer(mid)
+        am.prune()
+        self.assertEqual(am._expected(), [self.other()])
+        am.fetch_now()
+        self.assertEqual(self.texts(), ["answer"])
+
+    def test_follow_up_reaches_the_session_that_was_cleared_there(self):
+        with self.at(self.there):
+            old = am.register_claude("claude-old", self.b, os.getpid(), starting=True)
+        me = dict(self.asker, project=self.me["project"], cwd=self.a)
+        mid = am.send("claude@mini", "question", me=me, rows=[])[0]["id"]
+        with self.at(self.there):
+            am.send(None, "answer", me=old, reply_to=mid, rows=[])
+            new = am.register_claude("claude-new", self.b, os.getpid(), starting=True)
+            again = am.register_claude("claude-old", self.b, os.getppid(), starting=True)
+        self.fetch()
+        got = am.take(self.asker)[0]
+        am.send(None, "and now?", me=self.asker, reply_to=got["id"], rows=[])
+        with self.at(self.there):
+            self.assertEqual([[m["text"] for m in am.take(s)] for s in (again, new)],
+                             [[], ["question", "and now?"]])
+
     def test_cleaning_keeps_a_question_that_cannot_be_read_now(self):
         mid = self.ask()
         path, old = am._log_path(mid), time.time() - 15 * 86400
