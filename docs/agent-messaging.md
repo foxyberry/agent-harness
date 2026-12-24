@@ -99,8 +99,9 @@ first about anything destructive or outside the project.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
   conversation logs of both tools. Records older than 28 days are removed the next time a
   message is sent, or exchanged with another machine. A message that waits unread in the mailbox of a
-  Claude session or a named tool stays. A message can be answered by its id as long as its record
-  exists; a question from another machine for 14 days.
+  Claude session or a named tool stays. A message can be answered by its id as long as its
+  record exists; a question from another machine for 14 days. Replying to an answer from another
+  machine also needs the record on that machine.
 
 ## Limits
 

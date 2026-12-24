@@ -571,6 +571,22 @@ class OneWayAnswerTest(TwoMachines):
             am._fetch(self.other(), {}, am._Children(), stop)
         stop.wait.assert_called_once_with(am.FETCH_WAIT)
 
+    def test_first_look_closes_its_input(self):
+        """An older version reads its input to the end before it answers."""
+        waits = []
+
+        def ssh(target, operation, request, wait=0, children=None):
+            waits.append(wait)
+            return {"messages": []}
+        stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]))
+        self.ask()
+        with mock.patch.object(am, "_ssh", ssh):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        self.assertEqual(waits, [0, am.FETCH_WAIT])
+        command = [sys.executable, "-c", "import sys; print(sys.stdin.read())"]
+        result = am._run_waiting(command, "all", 10, am._Children(), keep_open=False)
+        self.assertEqual((result.returncode, result.stdout), (0, "all\n"))
+
     def test_expired_answers_and_records_are_removed_while_fetching(self):
         self.answer(self.ask())
         with self.at(self.there):

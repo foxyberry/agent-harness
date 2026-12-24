@@ -919,7 +919,7 @@ class _Children:
                 process.kill()
 
 
-def _run_waiting(command, text, timeout, children):
+def _run_waiting(command, text, timeout, children, keep_open=True):
     """Like `subprocess.run`, for a command that waits. Its input stays open: that the input
     ends is how the other machine notices that nobody waits any more, even after a crash here.
     `children` lets another thread stop it."""
@@ -933,6 +933,8 @@ def _run_waiting(command, text, timeout, children):
             with contextlib.suppress(OSError):       # it ended already; its error says why
                 process.stdin.write(text)
                 process.stdin.flush()
+                if not keep_open:
+                    process.stdin.close()
             out = process.stdout.read()
             code = process.wait()
         finally:
@@ -957,7 +959,7 @@ def _ssh(target, operation, request, wait=0, children=None):
     text = json.dumps(request) + "\n"
     try:
         if children is not None:
-            r = _run_waiting(command, text, wait + SSH_TIMEOUT, children)
+            r = _run_waiting(command, text, wait + SSH_TIMEOUT, children, keep_open=wait > 0)
         else:
             r = subprocess.run(command, input=text, capture_output=True, text=True,
                                timeout=SSH_TIMEOUT)
@@ -1051,13 +1053,15 @@ def _push(msg, certain=True):
             answer = _ssh(msg["remote"], "deliver", request)
     except MsgError as e:
         certain = certain and isinstance(e, Unreachable)
-        _set_status(msg["id"], "failed" if certain else "unknown")
+        with _lock("sessions"):
+            _set_status(msg["id"], "failed" if certain else "unknown")
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
     target = dict(answer["to"], host=msg["to"]["host"])
     # `to.id` stays as it was: the hourly limit counts messages by it.
-    _set_status(msg["id"], answer["status"], delivered_to=target)
+    with _lock("sessions"):                  # `/clear` may move the question meanwhile
+        _set_status(msg["id"], answer["status"], delivered_to=target)
     return dict(msg, status=answer["status"]), target
 
 
@@ -1106,7 +1110,8 @@ def _wait_for_answers(request, closed):
     folder = _dir("outbox", node)
     for status, key in (("delivered", "done"), ("undelivered", "refused")):
         for mid in request.get(key) or []:
-            with contextlib.suppress(FileNotFoundError):
+            # `/clear` rewrites the record under the same lock.
+            with _lock("sessions"), contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(folder, _safe_id(mid) + ".json"))
                 _set_status(mid, status)
     prune()
@@ -1208,13 +1213,16 @@ def _fetch(node, checked, children, stop, once=False):
     looks once, too."""
     with _only_one(node) as mine:
         done, refused, pause = [], [], FETCH_BACKOFF[0]
+        # The first look does not wait: an older version there would read its input to the end
+        # before it says that it cannot do this.
+        answered = False
         while mine and enabled() and not stop.is_set():
             name = _host_of_node(node)
             until = (_read(os.path.join(_dir("fetch"), node + ".json")) or {}).get("until", 0)
             now = time.time()
             if not name or (until <= now and checked.get(node, 0) >= until and not done + refused):
                 return
-            wait = 0 if once or until <= now else FETCH_WAIT
+            wait = FETCH_WAIT if answered and until > now and not once else 0
             prune()
             try:
                 answers = _ssh(_host(name)["ssh"], "collect",
@@ -1231,7 +1239,7 @@ def _fetch(node, checked, children, stop, once=False):
                 continue
             if not enabled():                # switched off meanwhile: it stays over there
                 return
-            done, refused, postponed = [], [], False
+            answered, done, refused, postponed = True, [], [], False
             for answer in answers:
                 try:
                     stored = _receive(node, answer)
