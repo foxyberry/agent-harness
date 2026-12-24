@@ -270,6 +270,235 @@ class RemoteTest(TwoMachines):
                 am.link("mini")
         self.assertEqual(am._hosts(), {})
 
+    def guided(self, answers, *steps, key=".ssh/id_ed25519", settings=None):
+        """Run `connect`. Each step is the mode of the fake ssh after one started program."""
+        ran, steps, real = [], list(steps), subprocess.run
+        self.key = str(self.here / key)
+        settings = settings or (lambda command: "user %s\nhostname mini.lan\nport 22\n"
+                                "identityfile %s\n" % (
+                                    "other" if {"other@mini", "User=other"} & set(command)
+                                    else "me", self.key))
+
+        def run(command, **kw):
+            if command[:2] == ["ssh", "-G"]:
+                out = settings(command)
+                out, code = out if isinstance(out, tuple) else (out, 0)
+                return subprocess.CompletedProcess(command, code, out, "")
+            if "BatchMode=yes" in command or "-y" in command:
+                return real(command, **kw)
+            ran.append(command)
+            self.sent = kw.get("input")
+            step = steps.pop(0)
+            self.mode("denied" if step == "refused" else step)
+            return subprocess.CompletedProcess(command, 1 if step == "refused" else 0)
+        with mock.patch.object(am.subprocess, "run", run), \
+                mock.patch.object(am, "_account_home", lambda: str(self.here)), \
+                mock.patch("builtins.input", side_effect=answers) as asked, \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                return am.connect("mini"), ran, asked
+            except am.MsgError as e:
+                return str(e), ran, asked
+
+    def new_key(self, name="id_ed25519", passphrase=""):
+        path = self.here / ".ssh" / name
+        path.parent.mkdir(exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", name, "-f",
+                        str(path)], check=True, stdin=subprocess.DEVNULL)
+        return path
+
+    def test_link_sets_up_ssh_together_with_the_user(self):
+        self.new_key()
+        self.mode("key")
+        result, ran, _ = self.guided(["other", "y"], "denied", "ok")
+        self.assertEqual(result, ("mini", False, True))
+        self.assertEqual(am._hosts()["mini"]["ssh"], "other@mini")
+        self.assertEqual([c[0] for c in ran], ["ssh", "ssh"])
+        self.assertEqual(self.sent, pathlib.Path(self.key + ".pub").read_text())
+        for command, checking in ((ran[0], "ask"), (ran[1], "yes")):
+            # No settings file, and the first value of an option counts.
+            self.assertEqual(command[:4], ["ssh", "-T", "-F", "none"])
+            values = [o for o in command if o.startswith("StrictHostKeyChecking=")]
+            self.assertEqual(values[0], "StrictHostKeyChecking=" + checking)
+            for option in ("User=other", "HostName=mini.lan", "Port=22", "ControlPath=none"):
+                self.assertIn(option, command)
+
+    def test_the_key_is_added_on_a_line_of_its_own(self):
+        home = self.root / "account"
+        home.mkdir()
+        for before, after in ((None, "new\n"), ("old", "old\nnew\n"), ("old\n", "old\nnew\n")):
+            with self.subTest(before=before):
+                path = home / ".ssh/authorized_keys"
+                if before is not None:
+                    path.write_text(before)
+                subprocess.run(["sh", "-c", am._ADD_KEY], input="new\n", text=True, check=True,
+                               env=dict(os.environ, HOME=str(home)))
+                self.assertEqual(path.read_text(), after)
+        self.assertEqual(os.stat(home / ".ssh").st_mode & 0o777, 0o700)
+
+    def test_the_public_key_belongs_to_the_private_one(self):
+        key = self.new_key()
+        real = key.with_suffix(".pub").read_text()
+        key.with_suffix(".pub").write_text("ssh-ed25519 OLD me\n")
+        self.assertEqual(am._public_key(str(key)), real)
+        key.with_suffix(".pub").unlink()
+        self.assertEqual(am._public_key(str(key)), real)
+
+    def test_link_adds_no_key_that_it_cannot_check(self):
+        key = self.new_key(passphrase="secret")
+        self.new_key("someone")
+        os.replace(self.here / ".ssh/someone.pub", key.with_suffix(".pub"))
+        self.mode("denied")
+        result, ran, _ = self.guided(["me"])
+        self.assertIn("has a passphrase", result)
+        self.assertEqual(ran, [])
+
+    def test_link_asks_nothing_when_ssh_works(self):
+        result, ran, asked = self.guided([])
+        self.assertEqual((result[0], ran, asked.call_count), ("mini", [], 0))
+
+    def test_link_keeps_an_existing_key_and_account(self):
+        key = self.new_key()
+        (self.here / ".ssh/id_rsa.pub").write_text("its private key was moved away")
+        self.mode("denied")
+        def settings(_command):
+            return ("user me\nhostname mini\nport 22\n" + "".join(
+                "identityfile %s\n" % (self.here / ".ssh" / n) for n in ("id_rsa", "id_ed25519")))
+        result, ran, _ = self.guided(["", "y"], "ok", settings=settings)
+        self.assertEqual(result[0], "mini")
+        self.assertEqual(([c[0] for c in ran], self.sent),
+                         (["ssh"], key.with_suffix(".pub").read_text()))
+        self.assertEqual(am._hosts()["mini"]["ssh"], "mini")
+
+    def test_link_stops_when_the_user_or_the_machine_refuses(self):
+        self.new_key()
+        for mode, answers, steps, expected in (
+                ("key", ["me"], ["key"], "host key"),               # answered no to SSH
+                ("denied", ["me", "n"], [], "not linked"),          # adds no key
+                ("denied", ["me", ""], [], "not linked"),           # Enter is not a yes
+                ("denied", ["me", EOFError], [], "stopped"),        # Ctrl-D
+                ("denied", ["me", KeyboardInterrupt], [], "stopped"),
+                ("denied", ["me", "y"], ["refused"], "check the account name"),
+                ("denied", ["me", "y"], ["denied"], "still refuses the login")):
+            self.mode(mode)
+            with self.subTest(answers=answers, steps=steps):
+                self.assertRegex(self.guided(answers, *steps)[0], expected)
+        self.assertEqual(am._hosts(), {})
+
+    def test_link_leaves_creating_a_key_to_the_user(self):
+        self.mode("denied")
+        result, ran, _ = self.guided(["me"])
+        self.assertIn("ssh-keygen -t ed25519", result)
+        self.assertEqual((ran, (self.here / ".ssh").exists()), ([], False))
+        # Not where it could replace a file, or where SSH would not use it.
+        (self.here / ".ssh").mkdir()
+        self.assertNotIn("ssh-keygen", self.guided(["me"], key=".ssh/work")[0])
+        for name in ("id_ed25519", "id_ed25519.pub"):
+            path = self.here / ".ssh" / name
+            path.symlink_to("missing")
+            with self.subTest(name=name):
+                result, ran, _ = self.guided(["me"])
+                self.assertIn("finds no private key", result)
+                self.assertNotIn("ssh-keygen", result)
+                self.assertEqual(ran, [])
+            path.unlink()
+
+    def test_key_files_are_in_the_home_of_the_account(self):
+        import pwd
+        answer = subprocess.CompletedProcess([], 0, "user me\nhostname mini\nport 22\n"
+                                             "identityfile ~/.ssh/id_ed25519\n", "")
+        with mock.patch.object(am.subprocess, "run", return_value=answer), \
+                mock.patch.dict(os.environ, HOME=str(self.here)):
+            self.assertEqual(am._ssh_settings("mini")[1],
+                             [pwd.getpwuid(os.getuid()).pw_dir + "/.ssh/id_ed25519"])
+
+    def test_link_uses_only_a_plain_key_path(self):
+        self.mode("denied")
+        (self.here / ".ssh").mkdir()
+        for key in (".ssh/id_%h", ".ssh/work key", ".ssh/${USER}"):
+            (self.here / (key + ".pub")).write_text("ssh-ed25519 A me\n")
+            with self.subTest(key=key):
+                self.assertIn("name the key file", self.guided(["me"], key=key)[0])
+        for key in ("none", "id_mini"):       # joined to an absolute path these would look plain
+            with self.subTest(key=key), mock.patch.object(am, "_ssh_settings",
+                                                          lambda _t, key=key:
+                                                          ({"user": "me"}, [key])):
+                self.assertIn("name the key file", self.guided(["me"])[0])
+
+    def test_link_stops_when_ssh_settings_are_unclear(self):
+        def by_command(command):              # Match host mini command *agent-msg*
+            user = "build" if "agent-msg" in command[-1] else "admin"
+            return "hostname mini\nport 22\nuser %s\n" % user
+        self.mode("denied")
+        same = "hostname mini\nport 22\nuser me\n"
+        def own_name(command):                # HostKeyAlias: the plain steps would not use it
+            return same + ("" if "-F" in command else "hostkeyalias dev\n")
+        def proxy(command):
+            return same + ("" if "-F" in command else "proxyjump j\n")
+
+        def revoked(command):                 # nor this
+            return same + ("" if "-F" in command else "revokedhostkeys /etc/revoked\n")
+        for settings in (by_command, own_name, revoked, lambda _command: "", proxy,
+                         lambda _command: same + "user a;b\n",
+                         lambda command: (same, int("agent-msg" in command[-1]))):
+            result, ran, _ = self.guided([], settings=settings)
+            self.assertIn("are special", result)
+            self.assertEqual(ran, [])
+
+    def test_common_ssh_settings_do_not_stop_link(self):
+        def settings(command):
+            return ("user me\nhostname mini\nport 22\n" + ("" if "-F" in command else
+                    "hashknownhosts yes\nsendenv LANG\nidentityfile %s\n" % self.key))
+        self.new_key()
+        self.mode("denied")
+        self.assertEqual(self.guided(["me", "y"], "ok", settings=settings)[0][0], "mini")
+
+    def test_an_address_needs_a_name(self):
+        for target in ("192.168.1.20", "me@192.168.1.20", "fe80::1"):
+            with self.subTest(target=target), self.assertRaisesRegex(am.MsgError, "--name"):
+                am.link(target)
+        self.assertEqual(am.link("192.168.1.20", "mini")[0], "mini")
+
+    def test_file_error_there_is_not_a_refused_login(self):
+        answer = subprocess.CompletedProcess([], 2, "", "python3: Permission denied")
+        with mock.patch.object(am.subprocess, "run", return_value=answer), \
+                self.assertRaises(am.MsgError) as caught:
+            am.link("mini")
+        self.assertNotIsInstance(caught.exception, am.Unreachable)
+
+    def test_link_can_be_stopped_while_ssh_asks(self):
+        self.mode("denied")
+        with mock.patch.object(am, "_allow_login", side_effect=KeyboardInterrupt):
+            self.assertIn("stopped", self.guided(["me"])[0])
+
+    def test_link_names_a_missing_program(self):
+        self.mode("denied")
+        with mock.patch.object(am, "_allow_login",
+                               side_effect=FileNotFoundError(2, "missing", "ssh-keygen")):
+            self.assertIn("ssh-keygen is not installed", self.guided(["me"])[0])
+
+    def test_link_without_a_terminal_asks_nothing(self):
+        self.mode("denied")
+        with mock.patch.object(am, "connect", side_effect=AssertionError("asked")), \
+                mock.patch("sys.stdin", io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(am.main(["link", "mini"]), 1)
+        self.assertIn("ssh-copy-id", error.getvalue())
+
+    def test_link_asks_a_person_but_no_agent_in_a_terminal(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        for variable, person in (("CLAUDECODE", 0), ("CODEX_THREAD_ID", 0), ("OTHER", 1)):
+            env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CODEX_THREAD_ID")}
+            with self.subTest(variable=variable), \
+                    mock.patch.dict(os.environ, dict(env, **{variable: "1"}), clear=True), \
+                    mock.patch.object(am, "connect", return_value=("mini", True, True)) as guided, \
+                    mock.patch.object(am, "link", return_value=("mini", True, True)) as plain, \
+                    mock.patch("sys.stdin", Terminal()), mock.patch("sys.stdout", Terminal()):
+                self.assertEqual(am.main(["link", "mini"]), 0)
+                self.assertEqual((guided.call_count, plain.call_count), (person, 1 - person))
+
     def test_machine_that_is_down_sends_nothing_and_can_be_retried(self):
         self.codex(self.there, "codex-app", self.b)
         am.link("mini")
@@ -278,6 +507,12 @@ class RemoteTest(TwoMachines):
             am.send("codex@mini", "later", me=self.me, rows=[])
         self.mode("ok")
         self.assertEqual(am.retry(self.log()[0]["id"])[0]["status"], "queued")
+
+    def test_command_that_cannot_run_there_is_not_a_refused_login(self):
+        (self.there / ".agent-harness/bin/agent-msg").chmod(0o600)
+        with self.assertRaisesRegex(am.Unreachable, "Install or update") as caught:
+            am.link("mini")
+        self.assertEqual(caught.exception.step, "")
 
     def test_missing_plugin_on_the_other_machine(self):
         os.unlink(self.there / ".agent-harness/bin/agent-msg")
@@ -288,6 +523,7 @@ class RemoteTest(TwoMachines):
         am.link("mini")
         args = json.loads((self.root / "ssh-args").read_text())
         self.assertIn("BatchMode=yes", args)
+        self.assertIn("LogLevel=ERROR", args)        # QUIET in the settings would hide the reason
         self.assertIn("-T", args)
         # Said explicitly: the user's own ssh settings may accept new keys.
         self.assertIn("StrictHostKeyChecking=yes", args)

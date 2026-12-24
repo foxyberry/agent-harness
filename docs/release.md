@@ -51,6 +51,21 @@ content; it is read-only.
 
 ---
 
+## 0.19.0
+
+Messages between two machines are much easier to set up.
+
+- `agent-msg link <machine>` in a terminal leads through the SSH setup: the account name on the other
+  machine, its fingerprint, and letting your key log in there ([#189](https://github.com/foxyberry/agent-harness/issues/189)).
+- SSH has to work in one direction only. Answers from the other machine are fetched over your own
+  connection, so your computer does not have to accept SSH
+  ([#188](https://github.com/foxyberry/agent-harness/issues/188)). A link back is needed only if
+  agents there should start conversations.
+- Message records are kept for 28 days instead of 14.
+
+Update **both** machines and start new sessions; until then answers need a link back, as before.
+Both manifests are 0.19.0. **Close your Codex sessions first**, then use the update commands above.
+
 ## 0.18.0
 
 Claude Code and Codex sessions that are running can now message each other

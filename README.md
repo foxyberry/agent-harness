@@ -221,7 +221,7 @@ generated adapters are in sync.
 
 ## Status
 
-- Plugin version: `0.18.0`
+- Plugin version: `0.19.0`
 - Public marketplace installation verified for both Claude Code and Codex (measured on earlier
   releases, not re-run for every version)
 - 9 skills on both adapters; cross-tool handoff verified (saved by one, loaded by the other)

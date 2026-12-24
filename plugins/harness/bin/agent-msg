@@ -26,6 +26,7 @@ import contextlib
 import fcntl
 import json
 import os
+import pwd
 import re
 import secrets
 import select
@@ -56,9 +57,11 @@ CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 # are about trust. The others would break a call that runs one command and reads its output: a
 # preset command, port forwards that are already in use, and a shared connection that keeps
 # running in the background and holds the output open.
-SSH_OPTIONS = ("BatchMode=yes", "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
+SSH_OPTIONS = ("BatchMode=yes",           # first, see `_by_hand`
+               "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
                "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
-               "ConnectTimeout=8")
+               "ConnectTimeout=8",
+               "LogLevel=ERROR")          # what went wrong is read from what SSH says
 # A connection that waits has to notice that the network is gone, such as after sleep.
 SSH_WAIT_OPTIONS = ("ServerAliveInterval=15", "ServerAliveCountMax=3")
 SSH_TIMEOUT = 45           # one SSH call, including delivery on the other machine
@@ -891,7 +894,11 @@ def install_command():
 
 
 class Unreachable(MsgError):
-    """The other machine was certainly not reached, so nothing was delivered."""
+    """The other machine was certainly not reached, so nothing was delivered.
+    `step` names what `connect` can do about it: "key" or "login"."""
+    def __init__(self, text, step=""):
+        super().__init__(text)
+        self.step = step
 
 
 class _Children:
@@ -949,13 +956,19 @@ def _run_waiting(command, text, timeout, children, keep_open=True):
         return subprocess.CompletedProcess(command, code, out, errors.read())
 
 
+_REMOTE = '"$HOME/.agent-harness/bin/agent-msg" remote '
+
+
+def _options(options):
+    return [a for o in options for a in ("-o", o)]
+
+
 def _ssh(target, operation, request, wait=0, children=None):
     """Run one operation of this script on another machine: JSON in, JSON out."""
     if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
         raise MsgError("not an SSH name: %r" % target)
     options = SSH_OPTIONS + (SSH_WAIT_OPTIONS if children is not None else ())
-    command = ["ssh", "-T", *(a for o in options for a in ("-o", o)), "--", target,
-               '"$HOME/.agent-harness/bin/agent-msg" remote ' + operation]
+    command = ["ssh", "-T", *_options(options), "--", target, _REMOTE + operation]
     text = json.dumps(request) + "\n"
     try:
         if children is not None:
@@ -975,17 +988,22 @@ def _ssh(target, operation, request, wait=0, children=None):
                 raise kind("%s: %s" % (target, answer["error"]))
             return answer
     error = r.stderr.strip()
-    if "Host key verification failed" in error:
-        raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
-                          "terminal, check the key it shows, and try again." % (target, target))
-    if "Permission denied" in error:
-        raise Unreachable("%s refused the login. SSH has to work without a password: add this "
-                          "machine's public key there (ssh-copy-id %s)." % (target, target))
     if r.returncode in (126, 127):
         raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
                           "there and start one Claude or Codex session." % target)
+    if "Host key verification failed" in error:
+        raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
+                          "terminal, check the key it shows, and try again." % (target, target),
+                          "key")
+    if r.returncode == 255 and "Permission denied (" in error:     # from SSH, not from a file
+        raise Unreachable("%s refused the login. SSH has to work without a password: add this "
+                          "machine's public key there (ssh-copy-id -i <your key>.pub %s)."
+                          % (target, target),
+                          "login")
     if re.search(r"could not resolve|connect to host", error, re.I):
-        raise Unreachable("cannot connect to %s: %s" % (target, error.splitlines()[-1][:200]))
+        raise Unreachable("cannot connect to %s: %s\nIs SSH switched on there? On a Mac: System "
+                          "Settings > General > Sharing > Remote Login."
+                          % (target, error.splitlines()[-1][:200]))
     raise MsgError("%s gave no answer: %s" % (target, error[-300:] or "exit code %d"
                                               % r.returncode))
 
@@ -993,7 +1011,9 @@ def _ssh(target, operation, request, wait=0, children=None):
 def link(target, name=None):
     """Check the connection to another machine and remember it.
     Returns (name, linked back?, does it keep answers for this machine to fetch?)."""
-    name = (name or target.split("@")[-1].split(".")[0]).lower()
+    host = target.split("@")[-1]
+    # An address has no part that could serve as a name.
+    name = (name or ("" if re.match(r"^[0-9.]+$|.*:", host) else host.split(".")[0])).lower()
     if not re.match(r"^[a-z0-9][a-z0-9-]{0,40}$", name):
         raise MsgError("choose a short name: agent-msg link %s --name mini" % target)
     answer = _ssh(target, "hello", {"node": _node()})
@@ -1004,6 +1024,176 @@ def link(target, name=None):
         hosts[name] = {"ssh": target, "node": answer["node"]}
         _write(os.path.join(_dir(), "hosts.json"), hosts)
     return name, bool(answer.get("linked")), bool(answer.get("holds"))
+
+
+def _ask(question, default=""):
+    try:
+        return input("%s%s: " % (question, " [%s]" % default if default else "")).strip() or default
+    except (EOFError, KeyboardInterrupt):
+        raise MsgError("\nstopped, not linked")
+
+
+def _agreed(question):
+    return _ask(question + " (y/n)").lower() in ("y", "yes")
+
+
+# Settings that may differ from SSH's defaults while `link` guides the user: they decide neither
+# where a connection goes nor which machine is trusted.
+SSH_HARMLESS = {"host", "identityfile", "identitiesonly", "identityagent", "addkeystoagent",
+                "usekeychain", "forwardagent", "controlpath", "controlpersist", "sendenv", "setenv",
+                "hashknownhosts", "visualhostkey", "loglevel", "compression", "tcpkeepalive",
+                "serveraliveinterval", "serveralivecountmax", "gssapiauthentication"}
+
+
+def _ssh_settings(target):
+    """Where SSH would log in on this machine's settings, as {user, hostname, port}, and its key
+    files in order. The steps in `_by_hand` use no settings file. Whatever else they would do
+    differently is left to the user, such as a proxy, other known hosts or rules for single
+    commands (`Match command`)."""
+    def read(*arguments):
+        r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), *arguments],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return [] if r.returncode else [line.partition(" ")[::2] for line in r.stdout.splitlines()]
+
+    real = read("--", target, _REMOTE + "hello")
+    login = {k: v for k, v in real if k in ("user", "hostname", "port")}
+    special = [] if len(login) == 3 else ["incomplete"]
+    if not special:
+        special = [k for k, v in login.items() if not re.match(r"^[\w.:%@+-]+$", v)]
+    if not special:
+        plain = read("-F", "none", *_options(_login_options(login)), "--", login["hostname"],
+                     _REMOTE + "hello")
+        special = [k for k, _ in set(real) ^ set(read("--", target))]
+        special += [k for k, _ in set(real) ^ set(plain) if k not in SSH_HARMLESS]
+    if special:
+        raise MsgError("not linked: your SSH settings for %s are special (%s). Set up the login "
+                       "without a password yourself, then run this again."
+                       % (target, ", ".join(sorted(set(special))[:5])))
+    return login, [re.sub(r"^~(?=/)", lambda _: _account_home(), v)
+                   for k, v in real if k == "identityfile"]
+
+
+def _account_home():
+    """What SSH takes for `~`: the home folder of the account, whatever HOME says."""
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def _login_options(login):
+    return ("User=" + login["user"], "HostName=" + login["hostname"], "Port=" + login["port"])
+
+
+def _with_account(target):
+    """Ask for the account on the other machine. SSH would silently use the name from here, and
+    a wrong one looks just like a wrong password."""
+    usual = _ssh_settings(target)[0]["user"]
+    account = _ask("Account name on %s (run `whoami` there to see it)" % target, usual)
+    return target if account == usual else "%s@%s" % (account, target)
+
+
+def _by_hand(login, command, *options, **kw):
+    """Run SSH for a step in which the user answers its questions. `-F none`: no settings file, so
+    nothing but `login` decides where it goes."""
+    options = options + SSH_OPTIONS[1:] + (           # the first value of an option counts
+        "ControlPath=none",) + _login_options(login)
+    return subprocess.run(["ssh", "-T", "-F", "none", *_options(options), "--", login["hostname"],
+                           command], text=True, **kw).returncode == 0
+
+
+def _accept_host_key(target):
+    login = _ssh_settings(target)[0]
+    print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. To compare, run this "
+          "there:\n  for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done\nAnswer yes "
+          "only if one of its lines has the same fingerprint.\n" % target, flush=True)
+    # Without a login: that comes with the next step. SSH asks on the terminal itself; what it
+    # reports besides, that the login is refused so far, would look like a failure here.
+    _by_hand(login, "true", "StrictHostKeyChecking=ask", "PreferredAuthentications=none",
+             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# Adds the key it reads to the account's list, on a line of its own.
+_ADD_KEY = ("exec sh -c 'cd && umask 077 && mkdir -p .ssh && { [ -z \"$(tail -c 1 "
+            ".ssh/authorized_keys 2>/dev/null)\" ] || echo >> .ssh/authorized_keys; } && "
+            "cat >> .ssh/authorized_keys'")
+
+
+def _public_key(key):
+    """The public part, from the private key itself: a `.pub` file next to it may belong to an old
+    key, or to someone else."""
+    r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", key], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode or len(r.stdout.splitlines()) != 1:
+        raise MsgError("not linked: the key %s has a passphrase or cannot be read. Let it log in "
+                       "there yourself, load it with ssh-add, then run this again." % key)
+    return r.stdout
+
+
+def _allow_login(target):
+    """Let one key, named to the user, log in there. Not with `ssh-copy-id`: it can take several
+    keys, and the user's SSH settings can send the commands it runs elsewhere."""
+    login, files = _ssh_settings(target)
+    # Only plain paths: SSH fills in signs such as %h itself, and `none` means no file at all.
+    special = [f for f in files if not re.match(r"^/[\w./@+-]+$", f)]
+    if special:
+        raise MsgError("not linked: your SSH settings for this machine name the key file %r. Set up "
+                       "the login without a password yourself, then run this again." % special[0])
+    key = next((f for f in files if os.path.exists(f)), "")
+    if not key:
+        # Creating one is left to the user and `ssh-keygen`, which asks before it replaces a file.
+        usual = os.path.join(_account_home(), ".ssh", "id_ed25519")
+        if usual not in files or os.path.lexists(usual) or os.path.lexists(usual + ".pub"):
+            raise MsgError("not linked: SSH finds no private key here (looked for %s). Set up the "
+                           "login without a password yourself, then run this again."
+                           % ", ".join(files or ["none"]))
+        raise MsgError("not linked yet: this machine has no SSH key. Create one, once, and press "
+                       "Enter at every question:\n  ssh-keygen -t ed25519\nThen run this again.")
+    public = _public_key(key)
+    if not _agreed("\nLet the key %s log in to the account %s on %s, so that no password is needed?"
+                   % (key, login["user"], login["hostname"])):
+        return False
+    print("SSH now asks for the password of the account %s on the other machine, not of this one."
+          % login["user"], flush=True)
+    # The host key was accepted before; an unknown one is refused here.
+    return _by_hand(login, _ADD_KEY, "PreferredAuthentications=keyboard-interactive,password",
+                    input=public)
+
+
+def connect(target, name=None):
+    """`link` for a person at a terminal: when SSH does not work yet, set it up together. SSH
+    itself asks about the host key and the password; neither passes through here."""
+    try:
+        return _connect(target, name)
+    except KeyboardInterrupt:
+        raise MsgError("\nstopped, not linked")
+    except FileNotFoundError as e:
+        raise MsgError("not linked: %s is not installed here. Install it, or set up SSH without a "
+                       "password yourself, and run this again." % e.filename)
+
+
+def _connect(target, name):
+    asked, tried = "@" in target, set()
+    while True:
+        try:
+            return link(target, name)
+        except Unreachable as e:
+            if e.step == "login" and e.step in tried:
+                raise MsgError("not linked: the key was added, but %s still refuses the login. If "
+                               "the key has a passphrase, load it with ssh-add and run this again."
+                               % target)
+            if not e.step or e.step in tried:
+                raise
+            if not asked:
+                asked, before = True, target
+                target = _with_account(target)
+                if target != before:
+                    continue
+            tried.add(e.step)
+            if e.step == "key":
+                _accept_host_key(target)
+            elif not _allow_login(target):
+                raise MsgError("not linked: %s does not accept this machine's key yet. If the "
+                               "password was refused, check the account name with `whoami` there "
+                               "and run: agent-msg link <account>@%s"
+                               % (target, target.split("@")[-1]))
 
 
 def _host(name):
@@ -1075,7 +1265,8 @@ def retry(mid):
     if time.time() - msg["ts"] > RETRY_DAYS * 86400:
         raise MsgError("message %s is too old to repeat safely. Send a new one." % mid)
     certain = msg["status"] == "failed"
-    _set_status(mid, "sending")          # so a retry that is interrupted counts as uncertain
+    with _lock("sessions"):
+        _set_status(mid, "sending")      # so a retry that is interrupted counts as uncertain
     return _push(msg, certain=certain)
 
 
@@ -1525,11 +1716,14 @@ def cmd_peers(args):
 
 
 def cmd_link(args):
-    name, linked, holds = link(args.target, args.name)
+    # Only a person is asked. An agent has no terminal, or gave its command a made-up one.
+    agent = os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID")
+    terminal = sys.stdin.isatty() and sys.stdout.isatty() and not agent
+    name, linked, holds = (connect if terminal else link)(args.target, args.name)
     print("linked %s. Send with: agent-msg send codex@%s \"...\"" % (name, name))
     if not linked and holds:
         print("Answers come back by themselves. Only if agents on %s should also start "
-              "conversations, link this machine there." % name)
+              "conversations, run agent-msg link <this machine's name> there too." % name)
     elif not linked:
         print("Answers from there need the way back: on %s, run agent-msg link <this machine's "
               "SSH name>." % name)
