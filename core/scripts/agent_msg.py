@@ -985,7 +985,8 @@ def _ssh(target, operation, request, wait=0, children=None):
                           "key")
     if "Permission denied" in error:
         raise Unreachable("%s refused the login. SSH has to work without a password: add this "
-                          "machine's public key there (ssh-copy-id %s)." % (target, target),
+                          "machine's public key there (ssh-copy-id -i <your key>.pub %s)."
+                          % (target, target),
                           "login")
     if r.returncode in (126, 127):
         raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
@@ -1060,13 +1061,21 @@ def _allow_login(target):
     if not key:
         usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
         key = usual if usual in files or not files else files[0]
+        if "%" in key or "$" in key:          # SSH fills these in, so the real name is not known
+            raise MsgError("not linked: your SSH settings name the key file %s. Create that key "
+                           "and copy it yourself, then run this again." % key)
         if os.path.exists(key):
             raise MsgError("not linked: %s exists without its public part. Create that with: "
                            "ssh-keygen -y -f %s > %s.pub" % (key, key, key))
         if not _agreed("\nThere is no SSH key here. Create %s without a passphrase?" % key):
             return False
         os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+        if subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key]).returncode:
+            raise MsgError("not linked: the key %s could not be created" % key)
+    with open(key + ".pub", encoding="utf-8", errors="replace") as f:
+        if sum(1 for line in f if line.strip() and not line.startswith("#")) != 1:
+            raise MsgError("not linked: %s.pub does not hold exactly one key. Copy the right one "
+                           "yourself, then run this again." % key)
     if not _agreed("\nCopy the public key %s.pub to %s, so that no password is needed?"
                    % (key, target)):
         return False
@@ -1091,6 +1100,10 @@ def _connect(target, name):
         try:
             return link(target, name)
         except Unreachable as e:
+            if e.step == "login" and e.step in tried:
+                raise MsgError("not linked: the key was copied, but %s still refuses the login. If "
+                               "the key has a passphrase, load it with ssh-add and run this again."
+                               % target)
             if not e.step or e.step in tried:
                 raise
             if not asked:

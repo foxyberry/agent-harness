@@ -270,10 +270,10 @@ class RemoteTest(TwoMachines):
                 am.link("mini")
         self.assertEqual(am._hosts(), {})
 
-    def guided(self, answers, *steps):
+    def guided(self, answers, *steps, key=".ssh/id_ed25519", keygen=0):
         """Run `connect`. Each step is the mode of the fake ssh after one started program."""
         ran, steps, real = [], list(steps), subprocess.run
-        self.key = str(self.here / ".ssh/id_ed25519")
+        self.key = str(self.here / key)
 
         def run(command, **kw):
             if "BatchMode=yes" in command:
@@ -282,8 +282,11 @@ class RemoteTest(TwoMachines):
             if command[:2] == ["ssh", "-G"]:
                 return subprocess.CompletedProcess(command, 0, "host mini\nuser me\nidentityfile %s\n"
                                                    % self.key, "")
-            code = 0
-            if command[0] != "ssh-keygen":
+            code = keygen
+            if command[0] == "ssh-keygen":
+                if not code:
+                    pathlib.Path(self.key + ".pub").write_text("ssh-ed25519 AAAA me\n")
+            else:
                 step = steps.pop(0)
                 code = 1 if step == "refused" else 0
                 self.mode("denied" if step == "refused" else step)
@@ -328,8 +331,10 @@ class RemoteTest(TwoMachines):
                 ("denied", ["me", "y", KeyboardInterrupt], [], "stopped"),
                 ("denied", ["me", "y", "n"], [], "not linked"),     # copies nothing
                 ("denied", ["me", "y", "y"], ["refused"], "check the account name"),
-                ("denied", ["me", "y", "y"], ["denied"], "refused the login")):
+                ("denied", ["me", "y", "y"], ["denied"], "still refuses the login")):
             self.mode(mode)
+            with contextlib.suppress(FileNotFoundError):
+                (self.here / ".ssh/id_ed25519.pub").unlink()
             with self.subTest(answers=answers, steps=steps):
                 self.assertRegex(self.guided(answers, *steps)[0], expected)
         self.assertEqual(am._hosts(), {})
@@ -341,6 +346,19 @@ class RemoteTest(TwoMachines):
         result, ran, _ = self.guided(["me"])
         self.assertIn("ssh-keygen -y", result)
         self.assertEqual({c[0] for c in ran}, {"ssh"})
+
+    def test_link_copies_only_a_file_with_one_key(self):
+        (self.here / ".ssh").mkdir()
+        (self.here / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 A me\nssh-ed25519 B you\n")
+        self.mode("denied")
+        result, ran, _ = self.guided(["me"])
+        self.assertIn("exactly one key", result)
+        self.assertEqual({c[0] for c in ran}, {"ssh"})
+
+    def test_link_creates_no_key_that_ssh_would_not_use(self):
+        self.mode("denied")
+        self.assertIn("name the key file", self.guided(["me"], key=".ssh/id_%h")[0])
+        self.assertIn("could not be created", self.guided(["me", "y"], keygen=1)[0])
 
     def test_link_names_a_missing_program(self):
         self.mode("denied")
