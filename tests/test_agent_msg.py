@@ -330,8 +330,15 @@ class DeliveryTest(Base):
 
     def test_uncertain_delivery_is_never_repeated(self):
         self.codex("codex-a", self.a)
-        (self.bin / "codex").write_text("#!/bin/sh\necho '[]' >> %s\nexec sleep 20\n" % self.calls)
-        with mock.patch.object(am, "CODEX_TIMEOUT", 2):
+        (self.bin / "codex").write_text("#!/bin/sh\necho '[]' >> %s\n" % self.calls)
+        real = subprocess.run
+
+        def run(command, **kw):               # Codex took the message and then did not answer
+            if "queue" not in command:
+                return real(command, **kw)
+            real(command, **dict(kw, timeout=None))
+            raise subprocess.TimeoutExpired(command, kw["timeout"])
+        with mock.patch.object(am.subprocess, "run", run):
             msg, _ = am.send("codex", "hi", me=self.me(self.a))
         self.assertEqual(msg["status"], "unknown")
         self.assertEqual(am.deliver(msg), "unknown")

@@ -52,8 +52,17 @@ agent-msg peers mini
 ```
 
 Now "ask codex on mini to run the tests" works, and so does
-`agent-msg send codex@mini "please run the tests"`. Run `link` on the other machine too, so that
-answers can come back.
+`agent-msg send codex@mini "please run the tests"`.
+
+Answers come back by themselves, even when the other machine cannot reach this one, such as a
+laptop that accepts no SSH. The other machine keeps the answer, and this one fetches it over its own
+connection while a Claude or Codex session is open here. That goes on for 24 hours after the last
+message. An answer written later than that arrives when you start another session here. An answer
+that nobody fetched for 14 days is not delivered any more.
+
+Run `link` on the other machine too only if agents there should start conversations with this one.
+Answers also need that way back while one of the two agents still runs with a plugin older than
+0.19.0; update both machines and start new sessions.
 
 The two folders are recognized as one project by the address of their git remote `origin`. If a
 project has none, name the session instead: take its id from `agent-msg peers mini` and send to
@@ -88,9 +97,11 @@ first about anything destructive or outside the project.
 - **Only your own user can send.** The folder `~/.agent-harness/messages` is closed to other users.
   On another machine, whoever can log in to your account over SSH can send.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
-  conversation logs of both tools. The folder is cleaned when a message is sent, or arrives
-  from another machine: records older than 14 days are removed. A message that nobody has read stays,
-  but after 14 days it can no longer be answered by its id.
+  conversation logs of both tools. Records older than 28 days are removed the next time a
+  message is sent, or exchanged with another machine. A message that waits unread in the mailbox of a
+  Claude session or a named tool stays. A message can be answered by its id as long as its
+  record exists; a question from another machine for 14 days. Replying to an answer from another
+  machine also needs the record on that machine.
 
 ## Limits
 
@@ -106,7 +117,7 @@ The last two stop two agents from talking to each other without end.
 - One-shot runs (`claude -p`, `codex exec`) can send, but they cannot be woken by an answer.
 - A Codex session started with `-c` or `--no-daemon` can receive messages, but it is listed as
   seen, not as open.
-- Not tried yet: the desktop apps, two real machines, and OpenClaw.
+- Not tried yet: the desktop apps and OpenClaw.
 
 ## When a message does not arrive
 
@@ -114,6 +125,7 @@ The last two stop two agents from talking to each other without end.
 |---|---|
 | The other session is not in `peers` | Start a new session there. A Claude session opened before the plugin was installed cannot receive. |
 | Codex got the message but cannot answer | It was opened before the plugin was installed, so it has no messaging tools. Start a new Codex session. |
+| `[held]` for an answer to another machine | That machine fetches it while a session is open there. If the last message is more than 24 hours old, start a new session there. |
 | `[waiting]` for a Claude session | It is read when the current step ends. |
 | A Codex session is listed as `waits for an approval` | Answer the question in its window. If no window shows it, run `codex resume <id>`. |
 | Messages are switched off | `agent-msg on` |
