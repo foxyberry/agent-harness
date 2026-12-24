@@ -51,8 +51,9 @@ agent-msg link mini          # the machine's name or address in your network
 ```
 
 If SSH was never used between the two, `link` leads you through it: the account name on the other
-machine, its fingerprint and, unless it already accepts your key, one time the password of that
-account. SSH asks for the last two itself; the harness does not see them. `agent-msg peers mini` then shows who is there.
+machine, its fingerprint and, unless it already accepts your key, the login to that account, normally
+its password. SSH asks for the last two itself; the harness does not see them. If your key has a
+passphrase or your SSH settings are special, `link` says so and leaves this step to you. `agent-msg peers mini` then shows who is there.
 
 Now "ask codex on mini to run the tests" works, and so does
 `agent-msg send codex@mini "please run the tests"`.

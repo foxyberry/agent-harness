@@ -344,12 +344,15 @@ class RemoteTest(TwoMachines):
         self.assertEqual(am._public_key(str(key)), real)
         key.with_suffix(".pub").unlink()
         self.assertEqual(am._public_key(str(key)), real)
-        locked = self.new_key("locked", "secret")          # only its .pub file can be read
-        self.assertEqual(am._public_key(str(locked)), locked.with_suffix(".pub").read_text())
-        for text in ("ssh-ed25519 A me\nssh-ed25519 B you\n", ""):
-            locked.with_suffix(".pub").write_text(text)
-            with self.assertRaisesRegex(am.MsgError, "no single public key"):
-                am._public_key(str(locked))
+
+    def test_link_adds_no_key_that_it_cannot_check(self):
+        key = self.new_key(passphrase="secret")
+        self.new_key("someone")
+        os.replace(self.here / ".ssh/someone.pub", key.with_suffix(".pub"))
+        self.mode("denied")
+        result, ran, _ = self.guided(["me"])
+        self.assertIn("has a passphrase", result)
+        self.assertEqual(ran, [])
 
     def test_link_asks_nothing_when_ssh_works(self):
         result, ran, asked = self.guided([])
@@ -414,10 +417,12 @@ class RemoteTest(TwoMachines):
             return "hostname mini\nport 22\nuser %s\n" % user
         self.mode("denied")
         same = "hostname mini\nport 22\nuser me\n"
-        for settings in (by_command, lambda _command: "", lambda _command: same + "proxyjump j\n", lambda _command: same + "user a;b\n",
+        def own_name(command):                # HostKeyAlias: the plain steps would not use it
+            return same + ("" if "-F" in command else "hostkeyalias dev\n")
+        for settings in (by_command, own_name, lambda _command: "", lambda _command: same + "proxyjump j\n", lambda _command: same + "user a;b\n",
                          lambda command: (same, int("agent-msg" in command[-1]))):
             result, ran, _ = self.guided([], settings=settings)
-            self.assertIn("could not be read, use a proxy or depend", result)
+            self.assertIn("could not be read, or are special", result)
             self.assertEqual(ran, [])
 
     def test_file_error_there_is_not_a_refused_login(self):

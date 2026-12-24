@@ -1035,23 +1035,28 @@ def _agreed(question):
 
 def _ssh_settings(target):
     """Where SSH would log in on this machine's settings, as {user, hostname, port}, and its key
-    files in order. Settings can depend on the command (`Match command`); then the key would be
-    copied for another login than the one that is used later, so that is left to the user."""
-    found = []
-    for command in ([_REMOTE + "hello"], []):
-        r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), "--", target, *command],
+    files in order. The steps in `_by_hand` use no settings file, so anything that they would do
+    differently is left to the user: settings that depend on the command (`Match command`), a
+    proxy, or another place or name for known host keys."""
+    def read(*arguments):
+        r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), *arguments],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        pairs = [line.partition(" ")[::2] for line in r.stdout.splitlines()]
-        found.append(not r.returncode and
-                     [(k, v) for k, v in pairs if k in ("user", "hostname", "port", "proxyjump",
-                                                        "proxycommand", "identityfile")])
-    login = {k: v for k, v in found[0] or [] if k != "identityfile" and v != "none"}
-    if (found[0] != found[1] or set(login) != {"user", "hostname", "port"}
-            or not all(re.match(r"^[\w.:%@+-]+$", v) for v in login.values())):
-        raise MsgError("not linked: your SSH settings for %s could not be read, use a proxy or depend "
-                       "on the command. Set up the login without a password yourself, then run this "
-                       "again." % target)
-    return login, [os.path.expanduser(v) for k, v in found[0] if k == "identityfile"]
+        return [] if r.returncode else [line.partition(" ")[::2] for line in r.stdout.splitlines()]
+
+    def only(settings, *names):
+        return [(k, v) for k, v in settings if k in names]
+    where = ("user", "hostname", "port", "proxyjump", "proxycommand")
+    trust = ("hostkeyalias", "userknownhostsfile", "globalknownhostsfile", "knownhostscommand")
+    real, plain = read("--", target, _REMOTE + "hello"), read("--", target)
+    login = {k: v for k, v in only(real, *where) if v != "none"}
+    if (set(login) != {"user", "hostname", "port"}
+            or not all(re.match(r"^[\w.:%@+-]+$", v) for v in login.values())
+            or only(real, "identityfile", *where) != only(plain, "identityfile", *where)
+            or only(real, *trust) != only(read("-F", "none", "--", login["hostname"]), *trust)):
+        raise MsgError("not linked: your SSH settings for %s could not be read, or are special (a "
+                       "proxy, own files for known hosts, or rules for single commands). Set up the "
+                       "login without a password yourself, then run this again." % target)
+    return login, [os.path.expanduser(v) for k, v in real if k == "identityfile"]
 
 
 def _with_account(target):
@@ -1077,9 +1082,9 @@ def _accept_host_key(target):
     print("\n%s is new to SSH on this machine. SSH now shows its fingerprint. To compare, run this "
           "there:\n  for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf $f; done\nAnswer yes "
           "only if one of its lines has the same fingerprint.\n" % target, flush=True)
-    # Without a password: that comes with the next step. SSH asks on the terminal itself; what it
+    # Without a login: that comes with the next step. SSH asks on the terminal itself; what it
     # reports besides, that the login is refused so far, would look like a failure here.
-    _by_hand(login, "true", "StrictHostKeyChecking=ask", "PreferredAuthentications=publickey",
+    _by_hand(login, "true", "StrictHostKeyChecking=ask", "PreferredAuthentications=none",
              stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1090,20 +1095,14 @@ _ADD_KEY = ("exec sh -c 'cd && umask 077 && mkdir -p .ssh && { [ -z \"$(tail -c 
 
 
 def _public_key(key):
-    """The public part, from the private key itself: a `.pub` file next to it may be an old one.
-    Only for a key with a passphrase that file is all there is."""
+    """The public part, from the private key itself: a `.pub` file next to it may belong to an old
+    key, or to someone else."""
     r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", key], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL)
-    text = r.stdout
-    if r.returncode:
-        with contextlib.suppress(OSError), open(key + ".pub", encoding="utf-8",
-                                                errors="replace") as f:
-            text = f.read()
-    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
-    if len(lines) != 1:
-        raise MsgError("not linked: there is no single public key for %s. Set up the login without "
-                       "a password yourself, then run this again." % key)
-    return lines[0] + "\n"
+    if r.returncode or len(r.stdout.splitlines()) != 1:
+        raise MsgError("not linked: the key %s has a passphrase or cannot be read. Let it log in "
+                       "there yourself, load it with ssh-add, then run this again." % key)
+    return r.stdout
 
 
 def _allow_login(target):
