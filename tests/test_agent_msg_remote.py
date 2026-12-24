@@ -357,7 +357,15 @@ class RemoteTest(TwoMachines):
 
     def test_link_creates_no_key_that_ssh_would_not_use(self):
         self.mode("denied")
-        self.assertIn("name the key file", self.guided(["me"], key=".ssh/id_%h")[0])
+        (self.here / ".ssh").mkdir()
+        for key in (".ssh/id_%h", ".ssh/work key", ".ssh/${USER}"):
+            (self.here / (key + ".pub")).write_text("ssh-ed25519 A me\n")
+            with self.subTest(key=key):
+                self.assertIn("name the key file", self.guided(["me"], key=key)[0])
+        for key in ("none", "id_mini"):       # joined to an absolute path these would look plain
+            with self.subTest(key=key), mock.patch.object(am, "_ssh_settings",
+                                                          lambda _t, key=key: ("me", [key])):
+                self.assertIn("name the key file", self.guided(["me"])[0])
         self.assertIn("could not be created", self.guided(["me", "y"], keygen=1)[0])
 
     def test_link_names_a_missing_program(self):
@@ -382,6 +390,12 @@ class RemoteTest(TwoMachines):
             am.send("codex@mini", "later", me=self.me, rows=[])
         self.mode("ok")
         self.assertEqual(am.retry(self.log()[0]["id"])[0]["status"], "queued")
+
+    def test_command_that_cannot_run_there_is_not_a_refused_login(self):
+        (self.there / ".agent-harness/bin/agent-msg").chmod(0o600)
+        with self.assertRaisesRegex(am.Unreachable, "Install or update") as caught:
+            am.link("mini")
+        self.assertEqual(caught.exception.step, "")
 
     def test_missing_plugin_on_the_other_machine(self):
         os.unlink(self.there / ".agent-harness/bin/agent-msg")

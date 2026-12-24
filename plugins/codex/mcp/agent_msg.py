@@ -979,6 +979,9 @@ def _ssh(target, operation, request, wait=0, children=None):
                 raise kind("%s: %s" % (target, answer["error"]))
             return answer
     error = r.stderr.strip()
+    if r.returncode in (126, 127):
+        raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
+                          "there and start one Claude or Codex session." % target)
     if "Host key verification failed" in error:
         raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
                           "terminal, check the key it shows, and try again." % (target, target),
@@ -988,9 +991,6 @@ def _ssh(target, operation, request, wait=0, children=None):
                           "machine's public key there (ssh-copy-id -i <your key>.pub %s)."
                           % (target, target),
                           "login")
-    if r.returncode in (126, 127):
-        raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
-                          "there and start one Claude or Codex session." % target)
     if re.search(r"could not resolve|connect to host", error, re.I):
         raise Unreachable("cannot connect to %s: %s\nIs SSH switched on there? On a Mac: System "
                           "Settings > General > Sharing > Remote Login."
@@ -1057,13 +1057,15 @@ def _accept_host_key(target):
 def _allow_login(target):
     """Copy one key, named to the user, and never others that an SSH agent may hold."""
     files = _ssh_settings(target)[1]
+    # Only plain paths: SSH fills in signs such as %h itself, and `none` means no file at all.
+    special = [f for f in files if not re.match(r"^/[\w./@+-]+$", f)]
+    if special:
+        raise MsgError("not linked: your SSH settings for this machine name the key file %r. Set up "
+                       "the login without a password yourself, then run this again." % special[0])
     key = next((f for f in files if os.path.exists(f + ".pub")), "")
     if not key:
         usual = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
         key = usual if usual in files or not files else files[0]
-        if "%" in key or "$" in key:          # SSH fills these in, so the real name is not known
-            raise MsgError("not linked: your SSH settings name the key file %s. Create that key "
-                           "and copy it yourself, then run this again." % key)
         if os.path.exists(key):
             raise MsgError("not linked: %s exists without its public part. Create that with: "
                            "ssh-keygen -y -f %s > %s.pub" % (key, key, key))
