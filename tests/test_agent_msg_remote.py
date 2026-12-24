@@ -275,9 +275,10 @@ class RemoteTest(TwoMachines):
         """Run `connect`. Each step is the mode of the fake ssh after one started program."""
         ran, steps, real = [], list(steps), subprocess.run
         self.key = str(self.here / key)
-        settings = settings or (lambda _command: "user %s\nhostname mini.lan\nport 22\n"
-                                "identityfile %s\n" % ("other" if "other@mini" in _command
-                                                       else "me", self.key))
+        settings = settings or (lambda command: "user %s\nhostname mini.lan\nport 22\n"
+                                "identityfile %s\n" % (
+                                    "other" if {"other@mini", "User=other"} & set(command)
+                                    else "me", self.key))
 
         def run(command, **kw):
             if command[:2] == ["ssh", "-G"]:
@@ -419,11 +420,29 @@ class RemoteTest(TwoMachines):
         same = "hostname mini\nport 22\nuser me\n"
         def own_name(command):                # HostKeyAlias: the plain steps would not use it
             return same + ("" if "-F" in command else "hostkeyalias dev\n")
-        for settings in (by_command, own_name, lambda _command: "", lambda _command: same + "proxyjump j\n", lambda _command: same + "user a;b\n",
+        def proxy(command):
+            return same + ("" if "-F" in command else "proxyjump j\n")
+
+        def revoked(command):                 # nor this
+            return same + ("" if "-F" in command else "revokedhostkeys /etc/revoked\n")
+        for settings in (by_command, own_name, revoked, lambda _command: "", proxy, lambda _command: same + "user a;b\n",
                          lambda command: (same, int("agent-msg" in command[-1]))):
             result, ran, _ = self.guided([], settings=settings)
-            self.assertIn("could not be read, or are special", result)
+            self.assertIn("are special", result)
             self.assertEqual(ran, [])
+
+    def test_common_ssh_settings_do_not_stop_link(self):
+        def settings(command):
+            return ("user me\nhostname mini\nport 22\n" + ("" if "-F" in command else
+                    "hashknownhosts yes\nsendenv LANG\nidentityfile %s\n" % self.key))
+        self.mode("denied")
+        self.assertEqual(self.guided(["me", "y", "y"], "ok", settings=settings)[0][0], "mini")
+
+    def test_an_address_needs_a_name(self):
+        for target in ("192.168.1.20", "me@192.168.1.20", "fe80::1"):
+            with self.subTest(target=target), self.assertRaisesRegex(am.MsgError, "--name"):
+                am.link(target)
+        self.assertEqual(am.link("192.168.1.20", "mini")[0], "mini")
 
     def test_file_error_there_is_not_a_refused_login(self):
         answer = subprocess.CompletedProcess([], 2, "", "python3: Permission denied")

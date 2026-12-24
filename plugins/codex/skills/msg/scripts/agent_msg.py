@@ -1009,7 +1009,9 @@ def _ssh(target, operation, request, wait=0, children=None):
 def link(target, name=None):
     """Check the connection to another machine and remember it.
     Returns (name, linked back?, does it keep answers for this machine to fetch?)."""
-    name = (name or target.split("@")[-1].split(".")[0]).lower()
+    host = target.split("@")[-1]
+    # An address has no part that could serve as a name.
+    name = (name or ("" if re.match(r"^[0-9.]+$|.*:", host) else host.split(".")[0])).lower()
     if not re.match(r"^[a-z0-9][a-z0-9-]{0,40}$", name):
         raise MsgError("choose a short name: agent-msg link %s --name mini" % target)
     answer = _ssh(target, "hello", {"node": _node()})
@@ -1033,30 +1035,43 @@ def _agreed(question):
     return _ask(question + " (y/n)").lower() in ("y", "yes")
 
 
+# Settings that may differ from SSH's defaults while `link` guides the user: they decide neither
+# where a connection goes nor which machine is trusted.
+SSH_HARMLESS = {"host", "identityfile", "identitiesonly", "identityagent", "addkeystoagent",
+                "usekeychain", "forwardagent", "controlpath", "controlpersist", "sendenv", "setenv",
+                "hashknownhosts", "visualhostkey", "loglevel", "compression", "tcpkeepalive",
+                "serveraliveinterval", "serveralivecountmax", "gssapiauthentication"}
+
+
 def _ssh_settings(target):
     """Where SSH would log in on this machine's settings, as {user, hostname, port}, and its key
-    files in order. The steps in `_by_hand` use no settings file, so anything that they would do
-    differently is left to the user: settings that depend on the command (`Match command`), a
-    proxy, or another place or name for known host keys."""
+    files in order. The steps in `_by_hand` use no settings file. Whatever else they would do
+    differently is left to the user, such as a proxy, other known hosts or rules for single
+    commands (`Match command`)."""
     def read(*arguments):
         r = subprocess.run(["ssh", "-G", *_options(SSH_OPTIONS), *arguments],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
         return [] if r.returncode else [line.partition(" ")[::2] for line in r.stdout.splitlines()]
 
-    def only(settings, *names):
-        return [(k, v) for k, v in settings if k in names]
-    where = ("user", "hostname", "port", "proxyjump", "proxycommand")
-    trust = ("hostkeyalias", "userknownhostsfile", "globalknownhostsfile", "knownhostscommand")
-    real, plain = read("--", target, _REMOTE + "hello"), read("--", target)
-    login = {k: v for k, v in only(real, *where) if v != "none"}
-    if (set(login) != {"user", "hostname", "port"}
-            or not all(re.match(r"^[\w.:%@+-]+$", v) for v in login.values())
-            or only(real, "identityfile", *where) != only(plain, "identityfile", *where)
-            or only(real, *trust) != only(read("-F", "none", "--", login["hostname"]), *trust)):
-        raise MsgError("not linked: your SSH settings for %s could not be read, or are special (a "
-                       "proxy, own files for known hosts, or rules for single commands). Set up the "
-                       "login without a password yourself, then run this again." % target)
+    real = read("--", target, _REMOTE + "hello")
+    login = {k: v for k, v in real if k in ("user", "hostname", "port")}
+    special = [] if len(login) == 3 else ["incomplete"]
+    if not special:
+        special = [k for k, v in login.items() if not re.match(r"^[\w.:%@+-]+$", v)]
+    if not special:
+        plain = read("-F", "none", *_options(_login_options(login)), "--", login["hostname"],
+                     _REMOTE + "hello")
+        special = [k for k, _ in set(real) ^ set(read("--", target))]
+        special += [k for k, _ in set(real) ^ set(plain) if k not in SSH_HARMLESS]
+    if special:
+        raise MsgError("not linked: your SSH settings for %s are special (%s). Set up the login "
+                       "without a password yourself, then run this again."
+                       % (target, ", ".join(sorted(set(special))[:5])))
     return login, [os.path.expanduser(v) for k, v in real if k == "identityfile"]
+
+
+def _login_options(login):
+    return ("User=" + login["user"], "HostName=" + login["hostname"], "Port=" + login["port"])
 
 
 def _with_account(target):
@@ -1071,8 +1086,7 @@ def _by_hand(login, command, *options, **kw):
     """Run SSH for a step in which the user answers its questions. `-F none`: no settings file, so
     nothing but `login` decides where it goes."""
     options = options + SSH_OPTIONS[1:] + (           # the first value of an option counts
-        "ControlPath=none", "User=" + login["user"], "HostName=" + login["hostname"],
-        "Port=" + login["port"])
+        "ControlPath=none",) + _login_options(login)
     return subprocess.run(["ssh", "-T", "-F", "none", *_options(options), "--", login["hostname"],
                            command], text=True, **kw).returncode == 0
 
