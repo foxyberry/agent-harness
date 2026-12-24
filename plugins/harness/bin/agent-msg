@@ -1157,7 +1157,8 @@ def retry(mid):
     if time.time() - msg["ts"] > RETRY_DAYS * 86400:
         raise MsgError("message %s is too old to repeat safely. Send a new one." % mid)
     certain = msg["status"] == "failed"
-    _set_status(mid, "sending")          # so a retry that is interrupted counts as uncertain
+    with _lock("sessions"):
+        _set_status(mid, "sending")      # so a retry that is interrupted counts as uncertain
     return _push(msg, certain=certain)
 
 
