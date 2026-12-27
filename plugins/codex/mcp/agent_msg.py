@@ -666,8 +666,8 @@ def _from_there(s):
     clean = {"id": _safe_id(s.get("id")), "tool": s["tool"],
              "project": _plain(s.get("project") or "", 100), "title": _plain(s.get("title") or "", 60),
              "updated": updated,
-             "open": bool(s.get("open")), "blocked": bool(s.get("blocked"))}
-    if s.get("one_way"):
+             "open": s.get("open") is True, "blocked": s.get("blocked") is True}
+    if s.get("one_way") is True:
         clean["one_way"] = True
     return clean
 
@@ -999,11 +999,11 @@ def _run(command, text, timeout, children, keep_open=False):
     amount and never longer than `timeout`, even if a child of the command keeps a pipe open.
     With `keep_open` the input stays open: that it ends is how the other machine notices that
     nobody waits any more, even after a crash here. `children` lets another thread stop it."""
+    end, ended, rest = time.monotonic() + timeout, None, text.encode()
     process = children.start(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, bufsize=0)
-    end, ended, rest = time.monotonic() + timeout, None, text.encode()
-    output = {process.stdout: bytearray(), process.stderr: bytearray()}
     try:
+        output = {process.stdout: bytearray(), process.stderr: bytearray()}
         with selectors.DefaultSelector() as pipes:
             os.set_blocking(process.stdin.fileno(), False)
             pipes.register(process.stdin, selectors.EVENT_WRITE)
@@ -1065,7 +1065,7 @@ def _number(digits):
     return int(digits)
 
 
-def _ssh(target, operation, request, wait=0, children=None):
+def _ssh(target, operation, request, wait=0, children=None, limit=SSH_TIMEOUT):
     """Run one operation of this script on another machine: JSON in, JSON out."""
     if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
         raise MsgError("not an SSH name: %r" % target)
@@ -1073,9 +1073,9 @@ def _ssh(target, operation, request, wait=0, children=None):
     command = ["ssh", "-T", *_options(options), "--", target, _REMOTE + operation]
     text = json.dumps(request) + "\n"
     try:
-        r = _run(command, text, wait + SSH_TIMEOUT, children or _Children(), keep_open=wait > 0)
+        r = _run(command, text, wait + limit, children or _Children(), keep_open=wait > 0)
     except subprocess.TimeoutExpired:
-        raise MsgError("%s did not answer in %d s" % (target, SSH_TIMEOUT))
+        raise MsgError("%s did not answer in %d s" % (target, limit))
     except OSError as e:
         raise Unreachable("could not run ssh: %s" % e)
     for line in r.stdout.splitlines():      # a login script may print other lines
@@ -1494,12 +1494,13 @@ def _receive(node, answer):
                     raise OSError("cannot read the earlier answer")
                 return (known["from"].get("node"), known.get("reply_to")) == (node, question["id"])
         # Both counts come from our own record of the question, not from the other machine.
-        count, hop = question.get("answers", 0), question.get("hop", 0) + 1
-        if count >= MAX_ANSWERS or hop > MAX_HOPS:
-            return False
-        if _machine_is_busy(node, sent=False):
-            raise OSError("too many answers for now")        # it stays there and comes later
-        _write(path, dict(question, answers=count + 1))
+        answers, hop = question.get("answers", []), question.get("hop", 0) + 1
+        if mid not in answers:                   # else storing it was interrupted
+            if len(answers) >= MAX_ANSWERS or hop > MAX_HOPS:
+                return False
+            if _machine_is_busy(node, sent=False):
+                raise OSError("too many answers for now")    # it stays there and comes later
+            _write(path, dict(question, answers=answers + [mid]))
         _write(stored, {"id": mid, "from": sender, "to": _brief(question["from"]), "text": text,
                         "ts": time.time(), "hop": hop, "reply_to": question["id"],
                         "fetched": True})
@@ -1561,11 +1562,12 @@ def _fetch(node, checked, children, stop, once=False):
             wait = FETCH_WAIT if answered and until > now and not once else 0
             prune()
             asked = time.monotonic()
+            limit = min(SSH_TIMEOUT, max(1, end - asked)) if once else SSH_TIMEOUT
             try:
                 answers = _ssh(_host(name)["ssh"], "collect",
                                {"node": node, "from_node": _node(), "done": done,
                                 "refused": refused, "wait": wait},
-                               wait=wait, children=children).get("messages")
+                               wait=wait, children=children, limit=limit).get("messages")
                 if not isinstance(answers, list):
                     raise MsgError("the answer could not be read")
             except MsgError as e:

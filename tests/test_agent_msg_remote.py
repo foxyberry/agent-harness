@@ -642,9 +642,20 @@ class RemoteTest(TwoMachines):
             am.link("mini")
         self.assertNotIsInstance(caught.exception, am.Unreachable)
 
+    def test_only_a_real_yes_counts(self):
+        clean = am._from_there({"id": "s", "tool": "codex", "open": "false", "blocked": "no",
+                                "one_way": 1})
+        self.assertEqual((clean["open"], clean["blocked"], "one_way" in clean), (False, False, False))
+
+    def test_nothing_is_started_for_text_that_cannot_be_sent(self):
+        children = am._Children()
+        with self.assertRaises(UnicodeEncodeError), \
+                mock.patch.object(children, "start", side_effect=AssertionError("started")):
+            am._run(["cat"], "\ud800", 5, children)
+
     def test_very_long_numbers_are_refused(self):
         am.link("mini")
-        self.script("ssh", "#!/bin/sh\necho '{\"agent-msg\": {\"peers\": %s}}'\n" % ("9" * 5000))
+        self.script("ssh", "#!/bin/sh\necho '{\"agent-msg\": {\"peers\": %s}}'\n" % ("9" * 1000))
         with self.assertRaisesRegex(am.MsgError, "could not be read"):
             am.remote_peers("mini")
 
@@ -917,7 +928,7 @@ class OneWayAnswerTest(TwoMachines):
         """An older version reads its input to the end before it answers."""
         waits = []
 
-        def ssh(target, operation, request, wait=0, children=None):
+        def ssh(target, operation, request, wait=0, children=None, **_options):
             waits.append(wait)
             return {"messages": []}
         stop = mock.Mock(is_set=mock.Mock(side_effect=[False, False, True]))
@@ -1067,7 +1078,7 @@ class OneWayAnswerTest(TwoMachines):
         self.assertEqual(stored, [True] * am.MAX_ANSWERS + [False] * 5)
         self.assertTrue(am._receive(self.other(), self.hostile(mid, "x0")))     # a repeat
         self.assertEqual({m["hop"] for m in am._read_all(am._dir("incoming"))}, {1})
-        question = dict(am._read(am._log_path(mid)), answers=0, hop=am.MAX_HOPS)
+        question = dict(am._read(am._log_path(mid)), answers=[], hop=am.MAX_HOPS)
         am._write(am._log_path(mid), question)
         self.assertFalse(am._receive(self.other(), self.hostile(mid, "y")))
 
@@ -1084,6 +1095,43 @@ class OneWayAnswerTest(TwoMachines):
         with mock.patch.object(am, "_ssh", return_value=flood):
             self.fetch()
         self.assertLessEqual(len(self.texts()), am.MAX_ANSWERS)
+
+    def test_a_full_disk_loses_no_answer(self):
+        mid = self.ask()
+        for i in range(am.MAX_ANSWERS - 1):
+            am._receive(self.other(), self.hostile(mid, "x%d" % i))
+        real = am._write
+
+        def full(path, data):
+            if "incoming" in path:
+                raise OSError("disk full")
+            real(path, data)
+        with mock.patch.object(am, "_write", full):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    am._receive(self.other(), self.hostile(mid, "last", text="last"))
+        self.assertTrue(am._receive(self.other(), self.hostile(mid, "last", text="last")))
+        self.assertTrue(am._receive(self.other(), self.hostile(mid, "last", text="last")))
+        self.assertFalse(am._receive(self.other(), self.hostile(mid, "more")))
+        am._hand_incoming({})
+        self.assertEqual(self.texts().count("last"), 1)
+
+    def test_one_look_ends_in_time_and_the_next_one_goes_on(self):
+        for text in ("1", "2"):
+            self.answer(self.ask(), text)
+        real, limits = am._ssh, []
+
+        def slow(*args, limit, **options):
+            limits.append(limit)
+            clock[0] += 50
+            return real(*args, limit=45, **options)
+        clock = [1000.0]
+        with mock.patch.object(am, "FETCH_BATCH", 1), mock.patch.object(am, "_ssh", slow), \
+                mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+        self.assertEqual(limits, [45, 10])
+        self.fetch()
+        self.assertEqual((self.texts(), self.held()), (["1", "2"], []))
 
     def test_an_id_that_is_taken_changes_nothing(self):
         first, second = self.ask(), self.ask()
