@@ -855,8 +855,14 @@ def _machine_is_busy(node, sent):
     and the other machine chooses the names of its own."""
     since, rows = time.time() - 3600, _read_all(_dir("log")) + _read_all(_dir("incoming"))
     return MAX_MACHINE_HOUR <= len({
-        m["id"] for m in rows if m.get("ts", 0) > since
+        m["id"] for m in rows if m.get("tried", m.get("ts", 0)) > since
         and (m.get("remote_node") if sent else m.get("fetched") and m["from"].get("node")) == node})
+
+
+def _check_machine(node, name):
+    if _machine_is_busy(node, sent=True):
+        raise MsgError("%d messages went to %s in the last hour. Stop and ask your user whether to "
+                       "continue." % (MAX_MACHINE_HOUR, name))
 
 
 def _brief(s):
@@ -1102,7 +1108,7 @@ def _ssh(target, operation, request, wait=0, children=None, limit=SSH_TIMEOUT):
     if r.returncode in (126, 127):
         raise Unreachable("agent-msg is not on %s yet. Install or update the agent-harness plugin "
                           "there and start one Claude or Codex session." % target)
-    if "Host key verification failed" in error:
+    if r.returncode == 255 and "Host key verification failed" in error:
         raise Unreachable("this machine does not know the host key of %s. Run `ssh %s` once in a "
                           "terminal, check the key it shows, and try again." % (target, target),
                           "key")
@@ -1111,7 +1117,7 @@ def _ssh(target, operation, request, wait=0, children=None, limit=SSH_TIMEOUT):
                           "machine's public key there (ssh-copy-id -i <your key>.pub %s)."
                           % (target, target),
                           "login")
-    if re.search(r"could not resolve|connect to host", error, re.I):
+    if r.returncode == 255 and re.search(r"could not resolve|connect to host", error, re.I):
         raise Unreachable("cannot connect to %s: %s\nIs SSH switched on there? On a Mac: System "
                           "Settings > General > Sharing > Remote Login."
                           % (target, _plain(error.splitlines()[-1], 200)))
@@ -1327,11 +1333,9 @@ def _send_remote(to, text, me, hop, reply_to, follows=False):
            "ts": time.time(), "hop": hop, "reply_to": reply_to or "", "status": "sending",
            "origin": project_origin(me.get("cwd")), "remote": host["ssh"],
            "remote_node": host["node"], "spec": spec, "follows": follows}
-    with _lock("send-" + _safe_id(me["id"])):
+    with _lock("send-" + _safe_id(me["id"])), _lock("machine-" + _safe_id(host["node"])):
         _check_limits(me, target, hop)
-        if _machine_is_busy(host["node"], sent=True):
-            raise MsgError("%d messages went to %s in the last hour. Stop and ask your user whether "
-                           "to continue." % (MAX_MACHINE_HOUR, name))
+        _check_machine(host["node"], name)
         _write(_log_path(msg["id"]), msg)
     prune()
     return _push(msg)
@@ -1394,8 +1398,13 @@ def retry(mid):
     if time.time() - msg["ts"] > RETRY_DAYS * 86400:
         raise MsgError("message %s is too old to repeat safely. Send a new one." % mid)
     certain = msg["status"] == "failed"
-    with _lock("sessions"):
-        _set_status(mid, "sending")      # so a retry that is interrupted counts as uncertain
+    with _lock("machine-" + _safe_id(msg["remote_node"])):
+        tried = msg.get("tried", msg["ts"])
+        if time.time() - tried > 3600:       # it is not in the count of this hour any more
+            _check_machine(msg["remote_node"], msg["to"].get("host"))
+            tried = time.time()
+        with _lock("sessions"):          # so a retry that is interrupted counts as uncertain
+            _set_status(mid, "sending", tried=tried)
     return _push(msg, certain=certain)
 
 
@@ -1600,7 +1609,9 @@ def _fetch(node, checked, children, stop, once=False):
             if once and answers and not fresh and not postponed:
                 return
             if answers and not fresh and not postponed:
-                checked[node], done, refused = now, [], []       # it only repeats itself
+                checked[node] = now              # it only repeats itself
+                if until <= now:                 # else it is told again what was received
+                    done, refused = [], []
             hasty = not answers and time.monotonic() - asked < min(wait, 5)
             if postponed or hasty or (answers and not new and not once):
                 if once:                         # do not ask again at once for nothing

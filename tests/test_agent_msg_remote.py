@@ -636,11 +636,21 @@ class RemoteTest(TwoMachines):
                 self.assertIn("not the one this machine knows", result)
                 self.assertEqual((ran, asked.call_count), ([], 0))
 
-    def test_other_errors_are_not_about_the_host_key(self):
-        self.script("ssh", "#!/bin/sh\necho 'Traceback: certificate revoked' >&2\nexit 1\n")
-        with self.assertRaisesRegex(am.MsgError, "certificate revoked") as caught:
-            am.link("mini")
-        self.assertNotIsInstance(caught.exception, am.Unreachable)
+    def test_other_errors_are_not_about_the_connection(self):
+        """After those the message may have arrived, so the same one is offered again."""
+        am.link("mini")
+        good = json.dumps({"agent-msg": {"to": {"id": "s1", "tool": "codex"}, "status": "queued"}})
+        for words in ("certificate revoked", "Host key verification failed after delivery",
+                      "connect to host db: refused"):
+            calls = self.root / "calls"
+            calls.write_text("")
+            self.script("ssh", "#!/bin/sh\ncat >> %s\nif [ $(wc -l < %s) -lt 2 ]; then echo '%s' >&2; "
+                        "exit 1; fi\necho '%s'\n" % (calls, calls, words, good))
+            with self.subTest(words=words):
+                msg, _ = am.send("codex@mini", "hi", me=self.me, rows=[])
+                self.assertEqual(msg["status"], "queued")
+                self.assertEqual([json.loads(l)["id"] for l in calls.read_text().splitlines()],
+                                 [msg["id"]] * 2)
 
     def test_only_a_real_yes_counts(self):
         clean = am._from_there({"id": "s", "tool": "codex", "open": "false", "blocked": "no",
@@ -1209,6 +1219,66 @@ class OneWayAnswerTest(TwoMachines):
             for path in pathlib.Path(am._dir("log")).glob("*.json"):
                 am._write(str(path), dict(am._read(str(path)), ts=time.time() - 3700))
             self.assertTrue(am._receive(self.other(), self.hostile(mid, "x5")))
+
+    def test_sessions_and_retries_share_the_hourly_limit(self):
+        with mock.patch.object(am, "MAX_MACHINE_HOUR", 1):
+            self.mode("down")
+            with self.assertRaises(am.MsgError) as caught:
+                self.ask()
+            self.mode("ok")
+            old = str(caught.exception).split()[-1]
+            am._write(am._log_path(old), dict(am._read(am._log_path(old)), ts=time.time() - 3700))
+            held, real = [], am._check_machine
+
+            def slow(*args):                             # both look before either has written
+                real(*args)
+                held.append(1)
+                time.sleep(0.3)
+            results = []
+
+            def send(name):
+                me = {"id": name, "tool": "claude", "cwd": self.a, "project": self.me["project"]}
+                try:
+                    results.append(am.send("codex@mini", "hi", me=me, rows=[])[0]["status"])
+                except am.MsgError as e:
+                    results.append("last hour" in str(e))
+            with mock.patch.object(am, "_check_machine", slow):
+                threads = [threading.Thread(target=send, args=(n,)) for n in ("one", "two")]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual((sorted(map(str, results)), len(held)), (["True", "queued"], 1))
+            with self.assertRaisesRegex(am.MsgError, "last hour"):
+                am.retry(old)
+            self.assertEqual(am._read(am._log_path(old))["status"], "failed")
+            for m in am._read_all(am._dir("log")):
+                am._write(am._log_path(m["id"]), dict(m, ts=time.time() - 3700))
+            self.assertEqual(am.retry(old)[0]["status"], "queued")
+            with self.assertRaisesRegex(am.MsgError, "last hour"):      # the retry counts now
+                self.ask()
+
+    def test_a_lost_confirmation_is_repeated_while_more_waits(self):
+        mid = self.ask()
+        for i in range(am.FETCH_BATCH + 1):
+            self.answer(mid, str(i))
+        real, sent, stop = am._ssh, [], threading.Event()
+        stop.wait = lambda _s: None
+
+        def ssh(target, operation, request, **options):
+            sent.append(len(request["done"]))
+            if len(sent) == 2:
+                raise am.MsgError("connection lost")
+            if len(sent) > 2 and not self.held():
+                stop.set()
+            if len(sent) == 3:                           # the confirmation was lost there
+                request = dict(request, done=[])
+            return real(target, operation, dict(request, wait=0))
+        with mock.patch.object(am, "_ssh", ssh):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        am._hand_incoming({})
+        self.assertEqual(self.texts(), [str(i) for i in range(am.FETCH_BATCH + 1)])
+        self.assertEqual((sent[3], self.held()), (am.FETCH_BATCH, []))
 
     def test_a_machine_that_does_not_wait_is_asked_with_a_pause(self):
         self.ask()

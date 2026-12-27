@@ -65,7 +65,8 @@ Answers come back by themselves, even when the other machine cannot reach this o
 laptop that accepts no SSH. The other machine keeps the answer, and this one fetches it over its own
 connection while a Claude or Codex session is open here. That goes on for 24 hours after the last
 message. An answer written later than that arrives when you start another session here. An answer
-that nobody fetched for 14 days is not delivered any more.
+that nobody fetched for 14 days, or that is over a limit [below](#limits) other than the hourly one,
+is not delivered any more.
 
 Run `link` on the other machine too only if agents there should start conversations with this one.
 Answers also need that way back while one of the two agents still runs with a plugin older than
