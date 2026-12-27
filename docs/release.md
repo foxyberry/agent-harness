@@ -51,6 +51,25 @@ content; it is read-only.
 
 ---
 
+## 0.19.1
+
+Security fixes for messages between machines. Update when you have linked another machine; on one
+machine nothing changes.
+
+- What another machine sends is checked before an agent reads it, and it cannot pass for text
+  outside the message.
+- One question to another machine gets at most 10 answers, and what one connection may send is
+  limited.
+- Connections in the background never forward your SSH agent or screen, whatever your SSH settings
+  say.
+- `agent-msg link` says so when the host key of a known machine has changed or was revoked, and its
+  suggested command keeps `--name` (#193).
+- After `agent-msg unlink`, a connection that is still open delivers nothing more. The SSH key that
+  `link` added stays in `~/.ssh/authorized_keys` on the other machine until you remove it.
+
+Update both machines and start new sessions. Both manifests are 0.19.1. **Close your Codex sessions
+first**, then use the update commands above.
+
 ## 0.19.0
 
 Messages between two machines are much easier to set up.

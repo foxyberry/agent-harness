@@ -101,8 +101,14 @@ first about anything destructive or outside the project.
 - **Permission prompts stay as they are.** If a session runs without prompts, a message can make it
   act without a prompt too. Claude Code holds messages of its own kind in that mode; messages from
   this plugin are not held.
-- **Only your own user can send.** The folder `~/.agent-harness/messages` is closed to other users.
-  On another machine, whoever can log in to your account over SSH can send.
+- **Who can send.** The folder `~/.agent-harness/messages` is closed to other users. From another
+  machine, whoever can log in to your account over SSH can send. A machine that you asked something
+  can answer without that: up to 10 answers to one question. Link only machines that you trust.
+- **A session with fewer permissions can ask one with more.** Codex runs shell commands in a sandbox,
+  but sending works from inside it, also to other projects and linked machines. What the other
+  session may do without asking you is decided by its own settings.
+- **Other users of the machine may glimpse a message to Codex.** Codex takes it as an argument of a
+  command, and the list of running programs shows that for a moment.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
   conversation logs of both tools. Records older than 28 days are removed the next time a
   message is sent, or exchanged with another machine. A message that waits unread in the mailbox of a
@@ -117,8 +123,9 @@ first about anything destructive or outside the project.
 | Length of a message | 8,000 characters; send a file path for more |
 | Answers in one chain | 12, then a person has to continue |
 | Messages from one session to another | 30 per hour |
+| Answers to one question to another machine | 10 |
 
-The last two stop two agents from talking to each other without end.
+They slow agents down that keep talking to each other. `agent-msg off` stops all messages at once.
 
 - macOS and Linux only. It was run on macOS; Linux has only the automated tests.
 - One-shot runs (`claude -p`, `codex exec`) can send, but they cannot be woken by an answer.
