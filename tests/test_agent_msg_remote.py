@@ -1143,18 +1143,60 @@ class OneWayAnswerTest(TwoMachines):
         self.fetch()
         self.assertEqual((self.texts(), self.held()), (["1", "2"], []))
 
+    def inbox(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(am.main(["inbox", "--as", "openclaw"]), 0)
+        return out.getvalue()
+
+    def test_the_reader_is_told_when_more_answers_may_wait_there(self):
+        mid = self.ask()
+        for text in ("one", "two"):
+            self.answer(mid, text)
+        with mock.patch.object(am, "FETCH_BATCH", 1), mock.patch.object(am, "ONE_LOOK", 0):
+            self.assertRegex(self.inbox(), "(?s)no messages.*fetched from mini.*look again later")
+        real, clock = am._ssh, [1000.0]
+
+        def slow(*args, **options):                  # the time is over after the first answer
+            clock[0] += am.ONE_LOOK + 1
+            return real(*args, **dict(options, limit=45))
+        with mock.patch.object(am, "FETCH_BATCH", 1), mock.patch.object(am, "_ssh", slow), \
+                mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            self.assertRegex(self.inbox(), "(?s)one.*fetched from mini.*look again later")
+        with mock.patch.object(am, "MAX_MACHINE_HOUR", 1):          # kept there for this hour
+            self.assertIn("look again later", self.inbox())
+        text = self.inbox()
+        self.assertIn("two", text)
+        self.assertNotIn("look again", text)
+        self.assertEqual(self.inbox(), "no messages\n")
+
+    def test_the_reader_is_told_when_more_messages_wait_here(self):
+        for i in range(21):
+            am._write(os.path.join(am._dir("mail", self.asker["id"]), "m%d.json" % i),
+                      {"id": "m%d" % i, "from": {"id": "s", "tool": "codex"}, "text": "t", "ts": i})
+        self.assertIn("1 more waiting here", self.inbox())
+        self.assertNotIn("more waiting", self.inbox())
+
     def test_an_id_that_is_taken_changes_nothing(self):
         first, second = self.ask(), self.ask()
-        self.assertTrue(am._receive(self.other(), self.hostile(first, text="original")))
         am._write(am._log_path("q3"), dict(am._read(am._log_path(first)), id="q3",
                                            remote_node="third", **{"from": {"id": "b", "tool": "codex"}}))
         with am._lock("hosts"):
             am._write(os.path.join(am.home(), "hosts.json"),
                       dict(am._hosts(), third={"ssh": "third", "node": "third"}))
+        self.assertTrue(am._receive(self.other(), self.hostile(first, text="original")))
+
+        def state():
+            kept = am._read(os.path.join(am._dir("incoming"), "x1.json")) or am._read(am._log_path("x1"))
+            return ([kept[k] for k in ("to", "from", "text", "reply_to")],
+                    [am._read(am._log_path(q)).get("answers") for q in (first, second, "q3")])
+        before = state()
+        self.assertEqual((before[0][0]["id"], before[0][2], before[1]),
+                         (self.asker["id"], "original", [["x1"], None, None]))
         for _ in ("waiting here", "handed over"):
             self.assertFalse(am._receive(self.other(), self.hostile(second, text="other")))
             self.assertFalse(am._receive("third", self.hostile("q3", text="other")))
             self.assertTrue(am._receive(self.other(), self.hostile(first, text="other")))
+            self.assertEqual(state(), before)
             am._hand_incoming({})
         self.assertEqual(self.texts(), ["original"])
 
@@ -1328,6 +1370,32 @@ class OneWayAnswerTest(TwoMachines):
         am._hand_incoming({})
         self.assertEqual((self.texts(), self.held()), (["late"], []))
         self.assertLess(len(calls), 20)
+
+    def test_the_time_of_a_long_wait_is_not_counted_as_useless(self):
+        mid = self.ask()
+        path = os.path.join(am._dir("fetch"), self.other() + ".json")
+        refused = [self.hostile("no", "n%d" % i) for i in range(am.FETCH_BATCH)]
+        valid, waits, clock, asked = self.hostile(mid, "late", text="late"), [], [0], []
+
+        def ssh(_target, _operation, request, wait=0, **_options):
+            asked.append(len(request["refused"]))
+            waits.append(wait)
+            if len(asked) == 1:
+                return {"messages": []}
+            if len(asked) == 2:                          # the 24 hours end during this wait
+                clock[0] += 800
+                am._write(path, {"node": self.other(), "until": time.time() - 1})
+            if len(asked) in (2, 3):                     # the first confirmation is lost
+                return {"messages": refused}
+            return {"messages": [] if request["done"] else [valid]}
+        stop = mock.Mock(is_set=lambda: len(asked) > 4,
+                         wait=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(am, "_ssh", ssh), \
+                mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        am._hand_incoming({})
+        self.assertEqual(waits[:2], [0, am.FETCH_WAIT])
+        self.assertEqual((asked[2:4], self.texts()), ([5, 5], ["late"]))
 
     def test_an_answer_is_counted_while_it_is_handed_over(self):
         am._receive(self.other(), self.hostile(self.ask()))

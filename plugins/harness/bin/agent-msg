@@ -1556,16 +1556,16 @@ def _fetch(node, checked, children, stop, once=False):
 
     After FETCH_HOURS it stops only once a last look has succeeded, so an answer that came while
     this machine slept is not left behind. `checked` starts empty in each process: a new session
-    looks once, too."""
+    looks once, too. With `once` it returns True when it ended before all answers were here."""
     with _only_one(node) as mine:
         done, refused, pause = [], [], FETCH_BACKOFF[0]
         # The first look does not wait: an older version there would read its input to the end
         # before it says that it cannot do this.
-        answered, seen, useful = False, set(), time.monotonic()
-        end = useful + ONE_LOOK
+        answered, seen, useless = False, set(), None
+        end = time.monotonic() + ONE_LOOK
         while mine and enabled() and not stop.is_set():
             if once and time.monotonic() > end:
-                return
+                return True
             name = _host_of_node(node)
             until = (_read(os.path.join(_dir("fetch"), node + ".json")) or {}).get("until", 0)
             now = time.time()
@@ -1584,7 +1584,7 @@ def _fetch(node, checked, children, stop, once=False):
                     raise MsgError("the answer could not be read")
             except MsgError as e:
                 if once:
-                    return
+                    return "unknown operation" not in str(e)
                 if "unknown operation" in str(e):      # an older version, which answers directly
                     pause = FETCH_WAIT
                 stop.wait(pause)
@@ -1610,16 +1610,18 @@ def _fetch(node, checked, children, stop, once=False):
                     seen.add(answer["id"])
                     new, fresh = new or stored, True
             if once and answers and not fresh and not postponed:
-                return
-            if new or postponed or not answers:
-                useful = time.monotonic()
-            elif until <= now and time.monotonic() - useful > FETCH_GIVE_UP:
+                return True
+            if new or postponed or not answers or until > time.time():
+                useless = None
+            elif useless is None:                # since when it sends nothing new
+                useless = time.monotonic()
+            elif time.monotonic() - useless > FETCH_GIVE_UP:
                 # Until then it was told again and again what was received: that can get lost.
                 checked[node], done, refused = now, [], []
             hasty = not answers and time.monotonic() - asked < min(wait, 5)
             if postponed or hasty or (answers and not new and not once):
                 if once:                         # do not ask again at once for nothing
-                    return
+                    return True
                 stop.wait(pause)
                 pause = min(pause * 2, FETCH_BACKOFF[1])
                 continue
@@ -1654,10 +1656,11 @@ def watch(stop, children):
 
 
 def fetch_now():
-    """For a tool that looks into its mailbox itself."""
-    for node in _expected() if enabled() else []:
-        _fetch(node, {}, _Children(), threading.Event(), once=True)
+    """For a tool that looks into its mailbox itself. Returns the machines that may have more."""
+    more = [_host_of_node(node) for node in (_expected() if enabled() else [])
+            if _fetch(node, {}, _Children(), threading.Event(), once=True)]
     _hand_incoming({})
+    return [name for name in more if name]
 
 
 def _remote_operation(operation, request, closed=lambda: False):
@@ -1807,9 +1810,10 @@ def _sent_text(msg, target):
     title = ', "%s"' % " ".join(target["title"].split())[:60] if target.get("title") else ""
     text = "sent %s to %s%s [%s]" % (msg["id"], _who(target), title, msg["status"])
     if msg["status"] == "held":
-        text += ("\nThe other machine fetches it by itself: within seconds if a Claude or Codex "
-                 "session is open there and the last message is less than %d hours old, "
-                 "otherwise when a session is started there. It takes %d answers to one question."
+        text += ("\nIt is kept here until the other machine fetches it: normally within seconds if a "
+                 "Claude or Codex session is open there and the last message is less than %d hours "
+                 "old, otherwise when a session is started there. That machine takes up to %d "
+                 "answers to one question, and its hourly limit can delay them."
                  % (FETCH_HOURS, MAX_ANSWERS))
     elif msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
@@ -1956,10 +1960,15 @@ def _named(name):
 
 
 def cmd_inbox(args):
-    if args.name:
-        fetch_now()
+    more = fetch_now() if args.name else []
     rows = take(_named(args.name)) if args.name else inbox(whoami(sessions()))
     print("\n\n".join(render(m) for m in rows) or "no messages")
+    left = len(os.listdir(_dir("mail", _named(args.name)["id"]))) if args.name else 0
+    if left:
+        print("\n%d more waiting here. Run the same command again to read them." % left)
+    if more:
+        print("\nNot everything could be fetched from %s this time. More answers may be waiting "
+              "there, so look again later." % ", ".join(more))
 
 
 def cmd_status(args):

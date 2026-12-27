@@ -91,7 +91,8 @@ agent-msg send codex "please review" --as openclaw
 agent-msg inbox --as openclaw            # read what arrived
 ```
 
-Nothing wakes such a tool. It has to look into its inbox itself.
+Nothing wakes such a tool. It has to look into its inbox itself. One look shows up to 20 messages and
+fetches answers from other machines for up to a minute; it says so when more may be waiting.
 
 ## What a message can do
 
