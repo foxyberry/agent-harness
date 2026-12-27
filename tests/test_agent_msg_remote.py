@@ -1293,11 +1293,55 @@ class OneWayAnswerTest(TwoMachines):
         am._receive(self.other(), same["messages"][0])
         am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
                   {"node": self.other(), "until": time.time() - 1})
-        stop, checked = mock.Mock(is_set=lambda: False), {}
-        with mock.patch.object(am, "_ssh", return_value=same) as calls:
-            am._fetch(self.other(), checked, am._Children(), stop)
-            am._fetch(self.other(), checked, am._Children(), stop)
-        self.assertEqual(calls.call_count, 2)
+        clock, checked, junk = [0], {}, iter(range(10 ** 6))
+        stop = mock.Mock(is_set=lambda: False, wait=lambda s: clock.__setitem__(0, clock[0] + s))
+        other = lambda *_a, **_o: {"messages": [self.hostile("no", "n%d" % next(junk))]}
+        with mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            for ssh in (mock.Mock(return_value=same), other):    # the same one, or refused ones
+                checked.clear()
+                start = clock[0]
+                with self.subTest(ssh=ssh), mock.patch.object(am, "_ssh", ssh):
+                    am._fetch(self.other(), checked, am._Children(), stop)
+                    self.assertLess(clock[0] - start, am.FETCH_GIVE_UP + 130)
+                    start = clock[0]
+                    am._fetch(self.other(), checked, am._Children(), stop)
+                    self.assertEqual(clock[0], start)            # not in this process again
+
+    def test_a_lost_confirmation_after_the_window_hides_nothing(self):
+        gone, mid = self.ask(), self.ask()
+        for i in range(am.FETCH_BATCH):
+            self.answer(gone, str(i))
+        self.answer(mid, "late")
+        os.unlink(am._log_path(gone))                    # its answers are refused
+        am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
+                  {"node": self.other(), "until": time.time() - 1})
+        real, calls = am._ssh, []
+
+        def ssh(target, operation, request, **options):
+            calls.append(len(request["refused"]))
+            if len(calls) in (2, 3):                     # the confirmation is lost twice
+                request = dict(request, refused=[])
+            return real(target, operation, dict(request, wait=0), **options)
+        stop = mock.Mock(is_set=lambda: len(calls) > 20 or not self.held())
+        with mock.patch.object(am, "_ssh", ssh):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        am._hand_incoming({})
+        self.assertEqual((self.texts(), self.held()), (["late"], []))
+        self.assertLess(len(calls), 20)
+
+    def test_an_answer_is_counted_while_it_is_handed_over(self):
+        am._receive(self.other(), self.hostile(self.ask()))
+        real, done = am._read_all, []
+
+        def moved_after_the_first_look(folder):
+            rows = real(folder)
+            if not done:
+                done.append(1)
+                am._hand_incoming({})
+            return rows
+        with mock.patch.object(am, "_read_all", moved_after_the_first_look), \
+                mock.patch.object(am, "MAX_MACHINE_HOUR", 1):
+            self.assertTrue(am._machine_is_busy(self.other(), sent=False))
 
     def test_unlinked_machine_delivers_nothing_more(self):
         mid = self.ask()

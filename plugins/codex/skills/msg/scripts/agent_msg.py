@@ -78,6 +78,7 @@ MAX_ANSWERS = 10           # that one question to another machine may get
 MAX_OUTPUT = 2_000_000     # bytes read from one SSH call
 ONE_LOOK = 60              # seconds that one look for answers may take, see `fetch_now`
 FETCH_TICK = 2.0           # seconds between looks at what there is to do
+FETCH_GIVE_UP = 600        # seconds without anything new, once FETCH_HOURS are over
 FETCH_BACKOFF = (5, 60)    # first and longest pause after a failed connection
 HAND_AGAIN = 60            # seconds until an answer for an ended session is tried again
 HAND_TRIES = 3             # times a Claude session is woken for the same message
@@ -853,7 +854,8 @@ def _check_limits(me, target, hop):
 def _machine_is_busy(node, sent):
     """Whether the hourly limit for another machine is reached. The limit above counts sessions,
     and the other machine chooses the names of its own."""
-    since, rows = time.time() - 3600, _read_all(_dir("log")) + _read_all(_dir("incoming"))
+    # In this order: an answer moves from `incoming` to `log`.
+    since, rows = time.time() - 3600, _read_all(_dir("incoming")) + _read_all(_dir("log"))
     return MAX_MACHINE_HOUR <= len({
         m["id"] for m in rows if m.get("tried", m.get("ts", 0)) > since
         and (m.get("remote_node") if sent else m.get("fetched") and m["from"].get("node")) == node})
@@ -1559,7 +1561,8 @@ def _fetch(node, checked, children, stop, once=False):
         done, refused, pause = [], [], FETCH_BACKOFF[0]
         # The first look does not wait: an older version there would read its input to the end
         # before it says that it cannot do this.
-        answered, seen, end = False, set(), time.monotonic() + ONE_LOOK
+        answered, seen, useful = False, set(), time.monotonic()
+        end = useful + ONE_LOOK
         while mine and enabled() and not stop.is_set():
             if once and time.monotonic() > end:
                 return
@@ -1608,10 +1611,11 @@ def _fetch(node, checked, children, stop, once=False):
                     new, fresh = new or stored, True
             if once and answers and not fresh and not postponed:
                 return
-            if answers and not fresh and not postponed:
-                checked[node] = now              # it only repeats itself
-                if until <= now:                 # else it is told again what was received
-                    done, refused = [], []
+            if new or postponed or not answers:
+                useful = time.monotonic()
+            elif until <= now and time.monotonic() - useful > FETCH_GIVE_UP:
+                # Until then it was told again and again what was received: that can get lost.
+                checked[node], done, refused = now, [], []
             hasty = not answers and time.monotonic() - asked < min(wait, 5)
             if postponed or hasty or (answers and not new and not once):
                 if once:                         # do not ask again at once for nothing
@@ -1805,7 +1809,8 @@ def _sent_text(msg, target):
     if msg["status"] == "held":
         text += ("\nThe other machine fetches it by itself: within seconds if a Claude or Codex "
                  "session is open there and the last message is less than %d hours old, "
-                 "otherwise when a session is started there." % FETCH_HOURS)
+                 "otherwise when a session is started there. It takes %d answers to one question."
+                 % (FETCH_HOURS, MAX_ANSWERS))
     elif msg["status"] == "unknown":
         text += "\nIt may have arrived. Check with the recipient before sending it again."
     elif target.get("blocked"):
