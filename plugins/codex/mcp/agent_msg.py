@@ -45,6 +45,7 @@ VERSION = 3
 MAX_TEXT = 8000            # characters in one message
 MAX_HOPS = 12              # replies in one chain before a person has to step in
 MAX_PER_HOUR = 30          # messages from one session to another
+MAX_MACHINE_HOUR = 60      # messages to one other machine, and answers from it
 LOG_DAYS = 28              # how long records of messages are kept
 HOLD_DAYS = 14             # to write an answer for another machine, and again to fetch it: both
                            # together must fit in LOG_DAYS, or its question is gone by then
@@ -63,6 +64,7 @@ CASELESS_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 SSH_OPTIONS = ("BatchMode=yes",           # first, see `_by_hand`
                "StrictHostKeyChecking=yes", "VerifyHostKeyDNS=no",
                "ForwardAgent=no", "ForwardX11=no",
+               "GSSAPIDelegateCredentials=no",
                "RemoteCommand=none", "ClearAllForwardings=yes", "ControlMaster=no",
                "ConnectTimeout=8",
                "LogLevel=ERROR")          # what went wrong is read from what SSH says
@@ -649,8 +651,8 @@ def _can_send(text):
 
 
 # What another machine may say about a message that it got; see `deliver`.
-_STATUS_THERE = re.compile(r"(queued( \(not started: .{0,200}\))?|waiting|handed|read|delivered|"
-                           r"undelivered|unknown)\Z")
+_STATUS_THERE = re.compile(r"(queued|waiting|handed|read|delivered|undelivered|unknown)"
+                           r"( \(not started: .*\))?\Z")
 
 
 def _from_there(s):
@@ -671,7 +673,10 @@ def _from_there(s):
 
 
 def _who(s):
-    text = "%s session %s" % (s["tool"], s["id"]) if s["tool"] != "cli" else "a terminal command"
+    if s["tool"] in ("claude", "codex"):
+        text = "%s session %s" % (s["tool"], s["id"])
+    else:
+        text = "a terminal command" if s["tool"] == "cli" else 'the mailbox "%s"' % s["tool"]
     if s.get("host"):
         text += " on %s" % s["host"]
     elif s.get("node"):
@@ -843,6 +848,15 @@ def _check_limits(me, target, hop):
     if count >= MAX_PER_HOUR:
         raise MsgError("%d messages went to this session in the last hour. Stop and ask your "
                        "user whether to continue." % count)
+
+
+def _machine_is_busy(node, sent):
+    """Whether the hourly limit for another machine is reached. The limit above counts sessions,
+    and the other machine chooses the names of its own."""
+    since, rows = time.time() - 3600, _read_all(_dir("log")) + _read_all(_dir("incoming"))
+    return MAX_MACHINE_HOUR <= len({
+        m["id"] for m in rows if m.get("ts", 0) > since
+        and (m.get("remote_node") if sent else m.get("fetched") and m["from"].get("node")) == node})
 
 
 def _brief(s):
@@ -1045,6 +1059,12 @@ def _options(options):
     return [a for o in options for a in ("-o", o)]
 
 
+def _number(digits):
+    if len(digits) > 20:                         # converting a very long one takes minutes
+        raise ValueError("number too long")
+    return int(digits)
+
+
 def _ssh(target, operation, request, wait=0, children=None):
     """Run one operation of this script on another machine: JSON in, JSON out."""
     if not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$", target):
@@ -1061,7 +1081,7 @@ def _ssh(target, operation, request, wait=0, children=None):
     for line in r.stdout.splitlines():      # a login script may print other lines
         if line.startswith('{"agent-msg":'):
             try:
-                answer = json.loads(line)["agent-msg"]
+                answer = json.loads(line, parse_int=_number)["agent-msg"]
             except (ValueError, KeyError, RecursionError):
                 answer = None
             if not isinstance(answer, dict):
@@ -1073,7 +1093,8 @@ def _ssh(target, operation, request, wait=0, children=None):
                 raise kind("\n".join("%s: %s" % (target, _line(l)) for l in lines))
             return answer
     error = r.stderr.strip()
-    if re.search(r"identification has changed|revoked", error, re.I):
+    if (r.returncode == 255 and "Host key verification failed" in error
+            and re.search(r"identification has changed|revoked", error, re.I)):
         raise Unreachable("SSH refused %s: its host key is not the one this machine knows, or was "
                           "revoked. Another machine may be answering in its place. Only if you know "
                           "why the key changed, such as a new system there, run `ssh %s` in a "
@@ -1308,6 +1329,9 @@ def _send_remote(to, text, me, hop, reply_to, follows=False):
            "remote_node": host["node"], "spec": spec, "follows": follows}
     with _lock("send-" + _safe_id(me["id"])):
         _check_limits(me, target, hop)
+        if _machine_is_busy(host["node"], sent=True):
+            raise MsgError("%d messages went to %s in the last hour. Stop and ask your user whether "
+                           "to continue." % (MAX_MACHINE_HOUR, name))
         _write(_log_path(msg["id"]), msg)
     prune()
     return _push(msg)
@@ -1340,10 +1364,12 @@ def _push(msg, certain=True):
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
-    status = _line(answer.get("status"))
     try:
-        if not _STATUS_THERE.match(status):
+        status = _STATUS_THERE.match(_line(answer.get("status")))
+        if not status:
             raise MsgError("unknown status")
+        # Without the reason: those would be words of the other machine between our own.
+        status = status.group(1) + (" (not started there)" if status.group(2) else "")
         target = _from_there(answer.get("to"))
     except MsgError:
         with _lock("sessions"):
@@ -1471,6 +1497,8 @@ def _receive(node, answer):
         count, hop = question.get("answers", 0), question.get("hop", 0) + 1
         if count >= MAX_ANSWERS or hop > MAX_HOPS:
             return False
+        if _machine_is_busy(node, sent=False):
+            raise OSError("too many answers for now")        # it stays there and comes later
         _write(path, dict(question, answers=count + 1))
         _write(stored, {"id": mid, "from": sender, "to": _brief(question["from"]), "text": text,
                         "ts": time.time(), "hop": hop, "reply_to": question["id"],
@@ -1532,6 +1560,7 @@ def _fetch(node, checked, children, stop, once=False):
                 return
             wait = FETCH_WAIT if answered and until > now and not once else 0
             prune()
+            asked = time.monotonic()
             try:
                 answers = _ssh(_host(name)["ssh"], "collect",
                                {"node": node, "from_node": _node(), "done": done,
@@ -1568,8 +1597,11 @@ def _fetch(node, checked, children, stop, once=False):
                     new, fresh = new or stored, True
             if once and answers and not fresh and not postponed:
                 return
-            if postponed or (answers and not new and not once):    # not again at once for nothing
-                if once:
+            if answers and not fresh and not postponed:
+                checked[node], done, refused = now, [], []       # it only repeats itself
+            hasty = not answers and time.monotonic() - asked < min(wait, 5)
+            if postponed or hasty or (answers and not new and not once):
+                if once:                         # do not ask again at once for nothing
                     return
                 stop.wait(pause)
                 pause = min(pause * 2, FETCH_BACKOFF[1])

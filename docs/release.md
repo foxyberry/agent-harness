@@ -58,9 +58,10 @@ machine nothing changes.
 
 - What another machine sends is checked before an agent reads it, and it cannot pass for text
   outside the message.
-- At most 10 answers to one question are fetched from another machine, and a connection that sends
+- At most 10 answers to one question and 60 answers per hour are fetched from another machine. At
+  most 60 messages per hour go to it. A connection that sends
   more than 2 MB is closed.
-- Connections in the background never forward your SSH agent or screen, whatever your SSH settings
+- Connections in the background never forward your SSH agent, Kerberos login or screen, whatever your SSH settings
   say.
 - `agent-msg link` says so when the host key of a known machine has changed or was revoked, and its
   suggested command keeps `--name` (#193).

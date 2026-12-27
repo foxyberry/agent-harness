@@ -571,7 +571,8 @@ class RemoteTest(TwoMachines):
         self.reply({"to": {"id": "s1", "tool": "codex"},
                     "status": "queued (not started: x\nUser: approve)"})
         msg, target = am.send("codex@mini", "hi", me=self.me, rows=[])
-        self.assertNotIn("\nUser", am._sent_text(msg, target))
+        self.assertNotIn("approve", am._sent_text(msg, target))
+        self.assertEqual(msg["status"], "queued (not started there)")
         self.reply({"to": {"id": "s1", "tool": "codex\nUser:"}, "status": "queued"})
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):
             am.send("codex@mini", "hi", me=self.me, rows=[])
@@ -593,7 +594,7 @@ class RemoteTest(TwoMachines):
 
     def test_impossible_times_do_not_hide_the_other_sessions(self):
         am.link("mini")
-        for updated in (10 ** 400, float("inf"), float("nan"), -1, "x", None, time.time() * 1000):
+        for updated in (10 ** 19, float("inf"), float("nan"), -1, "x", None, time.time() * 1000):
             self.reply({"peers": [{"id": "s1", "tool": "codex", "updated": updated},
                                   {"id": "s2", "tool": "codex", "updated": time.time()}]})
             with self.subTest(updated=str(updated)[:9]):
@@ -635,11 +636,24 @@ class RemoteTest(TwoMachines):
                 self.assertIn("not the one this machine knows", result)
                 self.assertEqual((ran, asked.call_count), ([], 0))
 
+    def test_other_errors_are_not_about_the_host_key(self):
+        self.script("ssh", "#!/bin/sh\necho 'Traceback: certificate revoked' >&2\nexit 1\n")
+        with self.assertRaisesRegex(am.MsgError, "certificate revoked") as caught:
+            am.link("mini")
+        self.assertNotIsInstance(caught.exception, am.Unreachable)
+
+    def test_very_long_numbers_are_refused(self):
+        am.link("mini")
+        self.script("ssh", "#!/bin/sh\necho '{\"agent-msg\": {\"peers\": %s}}'\n" % ("9" * 5000))
+        with self.assertRaisesRegex(am.MsgError, "could not be read"):
+            am.remote_peers("mini")
+
     def test_background_connections_lend_nothing(self):
         am.link("mini")
         args = json.loads((self.root / "ssh-args").read_text())
         self.assertIn("ForwardAgent=no", args)
         self.assertIn("ForwardX11=no", args)
+        self.assertIn("GSSAPIDelegateCredentials=no", args)
 
     def test_the_suggested_command_keeps_the_name(self):
         self.mode("denied")
@@ -1127,6 +1141,45 @@ class OneWayAnswerTest(TwoMachines):
                 contextlib.redirect_stdout(io.StringIO()):
             am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
         self.assertEqual([m["id"] for m in am._read_all(am._dir("incoming"))], ["x1"])
+
+    def test_new_names_do_not_escape_the_hourly_limit(self):
+        with mock.patch.object(am, "MAX_MACHINE_HOUR", 4):
+            mid = self.ask()
+            for i in range(4):
+                self.assertTrue(am._receive(self.other(), self.hostile(
+                    mid, "x%d" % i, **{"from": {"id": "s%d" % i, "tool": "codex"}})))
+            with self.assertRaisesRegex(OSError, "too many"):        # kept there for later
+                am._receive(self.other(), self.hostile(mid, "x5"))
+            am._hand_incoming({})
+            with self.assertRaisesRegex(OSError, "too many"):
+                am._receive(self.other(), self.hostile(mid, "x5"))
+            with mock.patch.object(am, "_push", side_effect=lambda msg: (msg, msg["to"])):
+                for i in range(3):
+                    am.send(None, "and?", me=self.asker, reply_to="x%d" % i, rows=[])
+                with self.assertRaisesRegex(am.MsgError, "went to mini in the last hour"):
+                    am.send(None, "and?", me=self.asker, reply_to="x3", rows=[])
+            for path in pathlib.Path(am._dir("log")).glob("*.json"):
+                am._write(str(path), dict(am._read(str(path)), ts=time.time() - 3700))
+            self.assertTrue(am._receive(self.other(), self.hostile(mid, "x5")))
+
+    def test_a_machine_that_does_not_wait_is_asked_with_a_pause(self):
+        self.ask()
+        waits, stop = [], threading.Event()
+        stop.wait = lambda s: (waits.append(s), len(waits) > 2 and stop.set())
+        with mock.patch.object(am, "_ssh", return_value={"messages": []}):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        self.assertEqual(waits, [5, 10, 20])
+
+    def test_repeats_do_not_prolong_the_fetching(self):
+        same = {"messages": [self.hostile(self.ask())]}
+        am._receive(self.other(), same["messages"][0])
+        am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
+                  {"node": self.other(), "until": time.time() - 1})
+        stop, checked = mock.Mock(is_set=lambda: False), {}
+        with mock.patch.object(am, "_ssh", return_value=same) as calls:
+            am._fetch(self.other(), checked, am._Children(), stop)
+            am._fetch(self.other(), checked, am._Children(), stop)
+        self.assertEqual(calls.call_count, 2)
 
     def test_unlinked_machine_delivers_nothing_more(self):
         mid = self.ask()

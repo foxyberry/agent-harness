@@ -123,9 +123,11 @@ first about anything destructive or outside the project.
 | Length of a message | 8,000 characters; send a file path for more |
 | Answers in one chain | 12, then a person has to continue |
 | Messages from one session to another | 30 per hour |
+| Messages to one other machine, and answers fetched from it | 60 per hour each; further answers come later |
 | Answers to one question that are fetched from another machine | 10 |
 
-They slow agents down that keep talking to each other. `agent-msg off` stops all messages at once.
+They slow agents down that keep talking to each other. `agent-msg off` stops all new messages at once; what Codex has already
+queued still arrives.
 
 - macOS and Linux only. It was run on macOS; Linux has only the automated tests.
 - One-shot runs (`claude -p`, `codex exec`) can send, but they cannot be woken by an answer.
