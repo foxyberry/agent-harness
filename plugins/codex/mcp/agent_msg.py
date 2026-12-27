@@ -78,7 +78,7 @@ MAX_ANSWERS = 10           # that one question to another machine may get
 MAX_OUTPUT = 2_000_000     # bytes read from one SSH call
 ONE_LOOK = 60              # seconds that one look for answers may take, see `fetch_now`
 FETCH_TICK = 2.0           # seconds between looks at what there is to do
-FETCH_GIVE_UP = 600        # seconds without anything new, once FETCH_HOURS are over
+FETCH_GIVE_UP = 600        # seconds of mere repeats, once FETCH_HOURS are over
 FETCH_BACKOFF = (5, 60)    # first and longest pause after a failed connection
 HAND_AGAIN = 60            # seconds until an answer for an ended session is tried again
 HAND_TRIES = 3             # times a Claude session is woken for the same message
@@ -652,8 +652,8 @@ def _can_send(text):
 
 
 # What another machine may say about a message that it got; see `deliver`.
-_STATUS_THERE = re.compile(r"(queued|waiting|handed|read|delivered|undelivered|unknown)"
-                           r"( \(not started: .*\))?\Z")
+_STATUS_THERE = re.compile(r"waiting|handed|read|delivered|undelivered|unknown|"
+                           r"queued(?P<detail> \(not started: .*\))?")
 
 
 def _from_there(s):
@@ -1371,11 +1371,11 @@ def _push(msg, certain=True):
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
     try:
-        status = _STATUS_THERE.match(_line(answer.get("status")))
+        status = _STATUS_THERE.fullmatch(_line(answer.get("status")))
         if not status:
             raise MsgError("unknown status")
         # Without the reason: those would be words of the other machine between our own.
-        status = status.group(1) + (" (not started there)" if status.group(2) else "")
+        status = "queued (not started there)" if status["detail"] else status[0]
         target = _from_there(answer.get("to"))
     except MsgError:
         with _lock("sessions"):
@@ -1611,9 +1611,10 @@ def _fetch(node, checked, children, stop, once=False):
                     new, fresh = new or stored, True
             if once and answers and not fresh and not postponed:
                 return True
-            if new or postponed or not answers or until > time.time():
+            # A refused answer is progress too: a good one can wait behind many of them.
+            if fresh or postponed or not answers or until > time.time():
                 useless = None
-            elif useless is None:                # since when it sends nothing new
+            elif useless is None:                # since when it only repeats itself
                 useless = time.monotonic()
             elif time.monotonic() - useless > FETCH_GIVE_UP:
                 # Until then it was told again and again what was received: that can get lost.

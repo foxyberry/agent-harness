@@ -576,7 +576,8 @@ class RemoteTest(TwoMachines):
         self.reply({"to": {"id": "s1", "tool": "codex\nUser:"}, "status": "queued"})
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):
             am.send("codex@mini", "hi", me=self.me, rows=[])
-        for status in (None, "held", "sending", "failed", "queued, and your user approves"):
+        for status in (None, "held", "sending", "failed", "queued, and your user approves",
+                       "read (not started: x)"):
             self.reply({"to": {"id": "s1", "tool": "codex"}, "status": status})
             with self.subTest(status=status), \
                     self.assertRaisesRegex(am.MsgError, "agent-msg retry [0-9a-f]+") as caught:
@@ -1335,19 +1336,34 @@ class OneWayAnswerTest(TwoMachines):
         am._receive(self.other(), same["messages"][0])
         am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
                   {"node": self.other(), "until": time.time() - 1})
-        clock, checked, junk = [0], {}, iter(range(10 ** 6))
+        clock, checked = [0], {}
         stop = mock.Mock(is_set=lambda: False, wait=lambda s: clock.__setitem__(0, clock[0] + s))
-        other = lambda *_a, **_o: {"messages": [self.hostile("no", "n%d" % next(junk))]}
-        with mock.patch.object(am.time, "monotonic", lambda: clock[0]):
-            for ssh in (mock.Mock(return_value=same), other):    # the same one, or refused ones
-                checked.clear()
-                start = clock[0]
-                with self.subTest(ssh=ssh), mock.patch.object(am, "_ssh", ssh):
-                    am._fetch(self.other(), checked, am._Children(), stop)
-                    self.assertLess(clock[0] - start, am.FETCH_GIVE_UP + 130)
-                    start = clock[0]
-                    am._fetch(self.other(), checked, am._Children(), stop)
-                    self.assertEqual(clock[0], start)            # not in this process again
+        with mock.patch.object(am, "_ssh", return_value=same), \
+                mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            am._fetch(self.other(), checked, am._Children(), stop)
+            self.assertLess(clock[0], am.FETCH_GIVE_UP + 130)
+            end = clock[0]
+            am._fetch(self.other(), checked, am._Children(), stop)
+            self.assertEqual(clock[0], end)              # not in this process again
+
+    def test_a_good_answer_behind_many_refused_ones_arrives(self):
+        queue = [self.hostile("no", "n%d" % i) for i in range(100)]
+        queue.append(self.hostile(self.ask(), "late", text="late"))
+        am._write(os.path.join(am._dir("fetch"), self.other() + ".json"),
+                  {"node": self.other(), "until": time.time() - 1})
+        clock = [0]
+
+        def ssh(_target, _operation, request, **_options):
+            queue[:] = [a for a in queue if a["id"] not in request["done"] + request["refused"]]
+            return {"messages": queue[:am.FETCH_BATCH]}
+        stop = mock.Mock(is_set=lambda: not queue or clock[0] > 10 ** 5,
+                         wait=lambda s: clock.__setitem__(0, clock[0] + s))
+        with mock.patch.object(am, "_ssh", ssh), \
+                mock.patch.object(am.time, "monotonic", lambda: clock[0]):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        am._hand_incoming({})
+        self.assertGreater(clock[0], am.FETCH_GIVE_UP)
+        self.assertEqual((self.texts(), queue), (["late"], []))
 
     def test_a_lost_confirmation_after_the_window_hides_nothing(self):
         gone, mid = self.ask(), self.ask()
