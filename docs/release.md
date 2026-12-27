@@ -54,8 +54,9 @@ content; it is read-only.
 ## 0.19.1
 
 Security fixes for messages between machines. Update when you have linked another machine. On one
-machine, the only change is the border around a received message, which is now random, and that
-text with a NUL character is refused.
+machine, only the frame of a received message changes: its border is random, its first line shows
+the message id, and a tool other than Claude and Codex appears as a mailbox. Text with a NUL character
+is refused.
 
 - What another machine sends is checked before an agent reads it, and it cannot pass for text
   outside the message.
