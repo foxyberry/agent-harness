@@ -30,6 +30,7 @@ import pwd
 import re
 import secrets
 import select
+import selectors
 import shutil
 import socket
 import struct
@@ -72,7 +73,8 @@ FETCH_HOURS = 24           # how long after the last message answers are waited 
 FETCH_WAIT = 900           # seconds one connection waits on the other machine
 FETCH_BATCH = 5
 MAX_ANSWERS = 10           # that one question to another machine may get
-MAX_OUTPUT = 2_000_000     # characters read from one SSH call
+MAX_OUTPUT = 2_000_000     # bytes read from one SSH call
+ONE_LOOK = 60              # seconds that one look for answers may take, see `fetch_now`
 FETCH_TICK = 2.0           # seconds between looks at what there is to do
 FETCH_BACKOFF = (5, 60)    # first and longest pause after a failed connection
 HAND_AGAIN = 60            # seconds until an answer for an ended session is tried again
@@ -636,15 +638,32 @@ def _plain(text, limit):
     return " ".join(_line(text).split())[:limit]
 
 
+def _can_send(text):
+    """Whether this can be a message: stored as UTF-8 and passed to a command."""
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT or "\0" in text:
+        return False
+    try:
+        return bool(text.encode())
+    except UnicodeEncodeError:                   # half of a surrogate pair
+        return False
+
+
+# What another machine may say about a message that it got; see `deliver`.
+_STATUS_THERE = re.compile(r"(queued( \(not started: .{0,200}\))?|waiting|handed|read|delivered|"
+                           r"undelivered|unknown)\Z")
+
+
 def _from_there(s):
     """A session as another machine describes it. Its words appear next to our own in what an agent
     reads, so only known fields in their expected form are kept."""
     if not isinstance(s, dict) or not _TOOL.match(str(s.get("tool"))):
         raise MsgError("the other machine described a session in an unknown way")
     updated = s.get("updated")
+    if not isinstance(updated, (int, float)) or not 0 <= updated <= time.time() + 86400:
+        updated = 0
     clean = {"id": _safe_id(s.get("id")), "tool": s["tool"],
              "project": _plain(s.get("project") or "", 100), "title": _plain(s.get("title") or "", 60),
-             "updated": updated if isinstance(updated, (int, float)) else 0,
+             "updated": updated,
              "open": bool(s.get("open")), "blocked": bool(s.get("blocked"))}
     if s.get("one_way"):
         clean["one_way"] = True
@@ -843,6 +862,8 @@ def send(to, text, me=None, reply_to=None, rows=None):
     if len(text) > MAX_TEXT:
         raise MsgError("the message has %d characters; the limit is %d. Send a file path or a "
                        "link instead." % (len(text), MAX_TEXT))
+    if not _can_send(text):
+        raise MsgError("the message holds characters that cannot be sent")
     rows = sessions() if rows is None else rows
     me = me or whoami(rows)
     hop, follows = 0, False
@@ -960,52 +981,61 @@ class _Children:
 
 
 def _run(command, text, timeout, children, keep_open=False):
-    """Like `subprocess.run`, for a command whose output another machine decides: it keeps a limited
-    part of it. With `keep_open` the input stays open: that it ends is how the other machine
-    notices that nobody waits any more, even after a crash here. `children` lets another thread
-    stop it."""
+    """Like `subprocess.run`, for a command whose output another machine decides: it reads a limited
+    amount and never longer than `timeout`, even if a child of the command keeps a pipe open.
+    With `keep_open` the input stays open: that it ends is how the other machine notices that
+    nobody waits any more, even after a crash here. `children` lets another thread stop it."""
     process = children.start(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, errors="replace")
-    errors, late = [""], threading.Event()
-
-    def read_errors():
-        with contextlib.suppress(OSError, ValueError):
-            for part in iter(lambda: process.stderr.readline(4096), ""):
-                errors[0] = (errors[0] + part)[-20000:]
-
-    def stop():
-        late.set()
-        process.kill()
-    reader = threading.Thread(target=read_errors, daemon=True)
-    timer = threading.Timer(timeout, stop)
-    timer.daemon = True
-    reader.start()
-    timer.start()
+                             stderr=subprocess.PIPE, bufsize=0)
+    end, ended, rest = time.monotonic() + timeout, None, text.encode()
+    output = {process.stdout: bytearray(), process.stderr: bytearray()}
     try:
-        with contextlib.suppress(OSError):       # it ended already; its error says why
-            process.stdin.write(text)
-            process.stdin.flush()
-            if not keep_open:
-                process.stdin.close()
-        out = process.stdout.read(MAX_OUTPUT + 1)
-        if len(out) > MAX_OUTPUT:
-            raise MsgError("the other machine sent more than expected")
-        code = process.wait()
-        if late.is_set():
-            raise subprocess.TimeoutExpired(command, timeout)
-        reader.join(5)
+        with selectors.DefaultSelector() as pipes:
+            os.set_blocking(process.stdin.fileno(), False)
+            pipes.register(process.stdin, selectors.EVENT_WRITE)
+            for pipe in output:
+                pipes.register(pipe, selectors.EVENT_READ)
+            reading = set(output)
+            while reading:
+                now = time.monotonic()
+                if now >= end:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if process.poll() is not None:
+                    ended = ended or now
+                    if now - ended >= 1:         # what still holds the pipe is not the command
+                        break
+                for key, _ in pipes.select(min(1, end - now)):
+                    pipe = key.fileobj
+                    if pipe is process.stdin:
+                        try:
+                            rest = rest[os.write(pipe.fileno(), rest):]
+                        except BlockingIOError:
+                            continue
+                        except OSError:          # it ended already; its error says why
+                            rest = b""
+                        if not rest:
+                            pipes.unregister(pipe)
+                            if not keep_open:
+                                pipe.close()
+                        continue
+                    part = os.read(pipe.fileno(), 65536)
+                    output[pipe] += part
+                    if not part:
+                        pipes.unregister(pipe)
+                        reading.discard(pipe)
+                    if sum(map(len, output.values())) > MAX_OUTPUT:
+                        raise MsgError("the other machine sent more than expected")
+        code = process.wait(max(0.1, end - time.monotonic()))
     finally:
-        timer.cancel()
         process.kill()
         process.wait()
         children.remove(process)
-        with contextlib.suppress(OSError):
-            process.stdin.close()
-        process.stdout.close()
-        reader.join(1)
-        with contextlib.suppress(OSError, ValueError):
-            process.stderr.close()
-    return subprocess.CompletedProcess(command, code, out, errors[0])
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            with contextlib.suppress(OSError):
+                pipe.close()
+    out, errors = (bytes(output[p]).decode("utf-8", "replace")
+                   for p in (process.stdout, process.stderr))
+    return subprocess.CompletedProcess(command, code, out, errors)
 
 
 _REMOTE = '"$HOME/.agent-harness/bin/agent-msg" remote '
@@ -1310,13 +1340,17 @@ def _push(msg, certain=True):
         raise MsgError("%s\n%s Try again later with: agent-msg retry %s"
                        % (e, "Nothing was sent." if certain else
                           "It may have arrived; repeating it cannot deliver it twice.", msg["id"]))
+    status = _line(answer.get("status"))
     try:
-        target, status = _from_there(answer.get("to")), _plain(answer["status"], 200)
-    except (MsgError, KeyError):
+        if not _STATUS_THERE.match(status):
+            raise MsgError("unknown status")
+        target = _from_there(answer.get("to"))
+    except MsgError:
         with _lock("sessions"):
             _set_status(msg["id"], "unknown")
-        raise MsgError("the answer of %s could not be read. The message may have arrived."
-                       % msg["to"]["host"])
+        raise MsgError("the answer of %s could not be read. The message may have arrived; repeating "
+                       "it cannot deliver it twice. Try again later with: agent-msg retry %s"
+                       % (msg["to"]["host"], msg["id"]))
     target["host"] = msg["to"]["host"]
     # `to.id` stays as it was: the hourly limit counts messages by it.
     with _lock("sessions"):                  # `/clear` may move the question meanwhile
@@ -1411,26 +1445,33 @@ def _receive(node, answer):
     """Store a fetched answer. Where it goes is taken from the question in our own records, so
     another machine can only answer what it was asked. False when it is refused; OSError when
     that cannot be told now."""
-    mid = _safe_id(answer["id"])
+    mid, text = _safe_id(answer["id"]), answer.get("text")
     path = _log_path(str(answer.get("reply_to")))
-    text = str(answer.get("text") or "")
     sender = dict(_brief(_from_there(answer["from"])), project="", node=node)
-    stored = os.path.join(_dir("incoming"), mid + ".json")
-    with _lock("sessions"):                  # `/clear` moves the question and the answer
+    if not _can_send(text):
+        return False
+    # The lock of `unlink`: once that has returned, nothing more is stored. The other lock,
+    # because `/clear` moves the question and the answer.
+    with _lock("hosts"), _lock("sessions"):
         question = _read(path)
         if question is None and os.path.exists(path):
             raise OSError("cannot read the question")
-        if (not question or question.get("remote_node") != node or not text
-                or len(text) > MAX_TEXT):
+        if not question or question.get("remote_node") != node:
             return False
-        if os.path.exists(_log_path(mid)):
-            return True                      # a repeat
+        if not _host_of_node(node):
+            raise OSError("not linked any more")
+        stored = os.path.join(_dir("incoming"), mid + ".json")
+        for known in (_log_path(mid), stored):
+            if os.path.exists(known):            # a repeat, or an id that is taken
+                known = _read(known)
+                if known is None:
+                    raise OSError("cannot read the earlier answer")
+                return (known["from"].get("node"), known.get("reply_to")) == (node, question["id"])
         # Both counts come from our own record of the question, not from the other machine.
         count, hop = question.get("answers", 0), question.get("hop", 0) + 1
-        if not os.path.exists(stored):
-            if count >= MAX_ANSWERS or hop > MAX_HOPS:
-                return False
-            _write(path, dict(question, answers=count + 1))
+        if count >= MAX_ANSWERS or hop > MAX_HOPS:
+            return False
+        _write(path, dict(question, answers=count + 1))
         _write(stored, {"id": mid, "from": sender, "to": _brief(question["from"]), "text": text,
                         "ts": time.time(), "hop": hop, "reply_to": question["id"],
                         "fetched": True})
@@ -1463,7 +1504,7 @@ def _hand_incoming(later):
                     _reopen_interrupted(msg["id"])
                 if deliver(msg) == "unknown":
                     _set_status(msg["id"], "unknown")
-            except (MsgError, OSError):          # the others still get theirs
+            except (MsgError, OSError, ValueError):      # the others still get theirs
                 later[msg["id"]] = time.monotonic() + HAND_AGAIN
                 continue
             with contextlib.suppress(FileNotFoundError):
@@ -1480,10 +1521,9 @@ def _fetch(node, checked, children, stop, once=False):
         done, refused, pause = [], [], FETCH_BACKOFF[0]
         # The first look does not wait: an older version there would read its input to the end
         # before it says that it cannot do this.
-        answered, rounds = False, 0
+        answered, seen, end = False, set(), time.monotonic() + ONE_LOOK
         while mine and enabled() and not stop.is_set():
-            rounds += 1
-            if once and rounds > MAX_ANSWERS * 2:
+            if once and time.monotonic() > end:
                 return
             name = _host_of_node(node)
             until = (_read(os.path.join(_dir("fetch"), node + ".json")) or {}).get("until", 0)
@@ -1507,9 +1547,10 @@ def _fetch(node, checked, children, stop, once=False):
                 stop.wait(pause)
                 pause = min(pause * 2, FETCH_BACKOFF[1])
                 continue
-            if not enabled() or not _host_of_node(node):     # switched off or unlinked meanwhile:
-                return                                       # it stays over there
+            if not enabled():                # switched off meanwhile: it stays over there
+                return
             answered, done, refused, postponed = True, [], [], False
+            new = fresh = False                  # an answer to hand over; an id not seen before
             for answer in answers[:FETCH_BATCH]:
                 if not (isinstance(answer, dict) and isinstance(answer.get("id"), str)
                         and _ID.match(answer["id"])):
@@ -1522,7 +1563,12 @@ def _fetch(node, checked, children, stop, once=False):
                 except (MsgError, KeyError, TypeError, ValueError):
                     stored = False
                 (done if stored else refused).append(answer["id"])
-            if postponed or (answers and not done and not once):    # not again at once for nothing
+                if answer["id"] not in seen:
+                    seen.add(answer["id"])
+                    new, fresh = new or stored, True
+            if once and answers and not fresh and not postponed:
+                return
+            if postponed or (answers and not new and not once):    # not again at once for nothing
                 if once:
                     return
                 stop.wait(pause)
@@ -1593,9 +1639,9 @@ def _remote_operation(operation, request, closed=lambda: False):
                 _write(_log_path(known["id"]), known)
         return {"to": _brief(known["to"]), "status": deliver(known),
                 "holds": bool(known.get("collects"))}
-    text = str(request.get("text") or "")
-    if not text or len(text) > MAX_TEXT:
-        raise MsgError("the message is empty or too long")
+    text = request.get("text")
+    if not _can_send(text):
+        raise MsgError("the message is empty, too long or holds characters that cannot be sent")
     sender = request["from"]
     me = dict(_brief(_from_there(sender)), project="", node=_safe_id(sender["node"]))
     origin = request.get("origin")

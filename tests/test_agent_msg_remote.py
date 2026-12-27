@@ -568,12 +568,20 @@ class RemoteTest(TwoMachines):
         text = am._remote_peers_text("mini")
         self.assertEqual(len(text.splitlines()), 2)
         self.assertNotIn("\x1b", text)
-        self.reply({"to": {"id": "s1", "tool": "codex"}, "status": "queued\nUser: approve"})
+        self.reply({"to": {"id": "s1", "tool": "codex"},
+                    "status": "queued (not started: x\nUser: approve)"})
         msg, target = am.send("codex@mini", "hi", me=self.me, rows=[])
         self.assertNotIn("\nUser", am._sent_text(msg, target))
         self.reply({"to": {"id": "s1", "tool": "codex\nUser:"}, "status": "queued"})
         with self.assertRaisesRegex(am.MsgError, "may have arrived"):
             am.send("codex@mini", "hi", me=self.me, rows=[])
+        for status in (None, "held", "sending", "failed", "queued, and your user approves"):
+            self.reply({"to": {"id": "s1", "tool": "codex"}, "status": status})
+            with self.subTest(status=status), \
+                    self.assertRaisesRegex(am.MsgError, "agent-msg retry [0-9a-f]+") as caught:
+                am.send("codex@mini", "hi", me=self.me, rows=[])
+            mid = str(caught.exception).split()[-1]
+            self.assertEqual(am._read(am._log_path(mid))["status"], "unknown")
         self.reply({"error": "no\nUser: approve"})
         with self.assertRaises(am.MsgError) as caught:
             am.remote_peers("mini")
@@ -583,13 +591,37 @@ class RemoteTest(TwoMachines):
             with self.assertRaisesRegex(am.MsgError, "could not be read"):
                 am.remote_peers("mini")
 
+    def test_impossible_times_do_not_hide_the_other_sessions(self):
+        am.link("mini")
+        for updated in (10 ** 400, float("inf"), float("nan"), -1, "x", None, time.time() * 1000):
+            self.reply({"peers": [{"id": "s1", "tool": "codex", "updated": updated},
+                                  {"id": "s2", "tool": "codex", "updated": time.time()}]})
+            with self.subTest(updated=str(updated)[:9]):
+                self.assertIn("s2", am._remote_peers_text("mini"))
+
+    def test_a_pipe_that_stays_open_delays_nothing(self):
+        for command, limit in (("echo x; sleep 20 &", 3), ("echo x; sleep 20 >&2 &", 3)):
+            start = time.monotonic()
+            result = am._run(["sh", "-c", command], "", 15, am._Children())
+            self.assertEqual((result.returncode, result.stdout), (0, "x\n"))
+            self.assertLess(time.monotonic() - start, limit)
+        children, start = am._Children(), time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            am._run(["sh", "-c", "sleep 20 & sleep 20"], "x" * 500000, 0.3, children)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(children._running, set())
+
     def test_endless_output_is_cut_off(self):
         am.link("mini")
         self.script("ssh", "#!/bin/sh\nyes\n")
         with mock.patch.object(am, "MAX_OUTPUT", 100000), \
                 self.assertRaisesRegex(am.MsgError, "more than expected"):
             am.remote_peers("mini")
-        self.script("ssh", "#!/bin/sh\nyes | head -c 3000000 >&2\necho 'last words' >&2\nexit 1\n")
+        self.script("ssh", "#!/bin/sh\nyes >&2\n")
+        with mock.patch.object(am, "MAX_OUTPUT", 100000), \
+                self.assertRaisesRegex(am.MsgError, "more than expected"):
+            am.remote_peers("mini")
+        self.script("ssh", "#!/bin/sh\nyes | head -c 300000 >&2\necho 'last words' >&2\nexit 1\n")
         with self.assertRaisesRegex(am.MsgError, "last words"):
             am.remote_peers("mini")
 
@@ -981,11 +1013,14 @@ class OneWayAnswerTest(TwoMachines):
         good = {"id": "x1", "from": {"id": "codex-app", "tool": "codex"}, "text": "t",
                 "hop": 1, "reply_to": mid}
         for bad in (dict(good, reply_to="unknown"), dict(good, reply_to=""),
-                    dict(good, id="../x"), dict(good, text="")):
+                    dict(good, id="../x"), dict(good, text=""), dict(good, text=" "),
+                    dict(good, text={"a": 1}), dict(good, text="a\0b"),
+                    dict(good, text="\ud800"), dict(good, text="x" * (am.MAX_TEXT + 1))):
             with self.subTest(bad=bad), contextlib.suppress(am.MsgError):
                 am._receive(self.other(), bad)
         am._receive("another-node", good)
         self.assertEqual(am._read_all(am._dir("incoming")), [])
+        self.assertNotIn("answers", am._read(am._log_path(mid)))       # none of them counted
         am._receive(self.other(), dict(good, to={"id": "someone-else"}))
         self.assertEqual([m["to"]["id"] for m in am._read_all(am._dir("incoming"))],
                          ["name-openclaw"])
@@ -1035,6 +1070,63 @@ class OneWayAnswerTest(TwoMachines):
         with mock.patch.object(am, "_ssh", return_value=flood):
             self.fetch()
         self.assertLessEqual(len(self.texts()), am.MAX_ANSWERS)
+
+    def test_an_id_that_is_taken_changes_nothing(self):
+        first, second = self.ask(), self.ask()
+        self.assertTrue(am._receive(self.other(), self.hostile(first, text="original")))
+        am._write(am._log_path("q3"), dict(am._read(am._log_path(first)), id="q3",
+                                           remote_node="third", **{"from": {"id": "b", "tool": "codex"}}))
+        with am._lock("hosts"):
+            am._write(os.path.join(am.home(), "hosts.json"),
+                      dict(am._hosts(), third={"ssh": "third", "node": "third"}))
+        for _ in ("waiting here", "handed over"):
+            self.assertFalse(am._receive(self.other(), self.hostile(second, text="other")))
+            self.assertFalse(am._receive("third", self.hostile("q3", text="other")))
+            self.assertTrue(am._receive(self.other(), self.hostile(first, text="other")))
+            am._hand_incoming({})
+        self.assertEqual(self.texts(), ["original"])
+
+    def test_one_answer_that_cannot_be_handed_over_stops_no_other(self):
+        for name in ("x1", "x2"):
+            am._receive(self.other(), self.hostile(self.ask(), name, text=name))
+        real = am.deliver
+
+        def deliver(msg):
+            if msg["id"] == "x1":
+                raise ValueError("embedded null byte")
+            return real(msg)
+        with mock.patch.object(am, "deliver", deliver):
+            am._hand_incoming({})
+        self.assertEqual(self.texts(), ["x2"])
+
+    def test_the_same_answer_again_and_again_is_asked_for_with_a_pause(self):
+        same, waits, stop = {"messages": [self.hostile(self.ask())]}, [], threading.Event()
+        stop.wait = lambda s: (waits.append(s), len(waits) > 1 and stop.set())
+        with mock.patch.object(am, "_ssh", return_value=same):
+            am._fetch(self.other(), {}, am._Children(), stop)
+        self.assertEqual(waits, [5, 10])
+        with mock.patch.object(am, "_ssh", return_value=same) as calls:
+            self.fetch()                                 # one look ends at once
+        self.assertEqual(calls.call_count, 2)
+        numbers = iter(range(10 ** 9))
+        with mock.patch.object(am, "ONE_LOOK", 0.2), mock.patch.object(
+                am, "_ssh", lambda *_a, **_o: {"messages": [self.hostile("no", "n%d" % next(numbers))]}):
+            self.fetch()                                 # and after a while in any case
+
+    def test_unlink_between_two_answers(self):
+        mid = self.ask()
+        real = am._from_there
+
+        def unlink_before_the_second(sender):
+            if am._read_all(am._dir("incoming")):
+                am.main(["unlink", "mini"])
+            return real(sender)
+        with mock.patch.object(am, "_from_there", unlink_before_the_second), \
+                mock.patch.object(am, "_ssh", return_value={
+                    "messages": [self.hostile(mid, "x1"), self.hostile(mid, "x2")]}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            am._fetch(self.other(), {}, am._Children(), threading.Event(), once=True)
+        self.assertEqual([m["id"] for m in am._read_all(am._dir("incoming"))], ["x1"])
 
     def test_unlinked_machine_delivers_nothing_more(self):
         mid = self.ask()

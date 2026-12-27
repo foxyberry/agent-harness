@@ -103,7 +103,7 @@ first about anything destructive or outside the project.
   this plugin are not held.
 - **Who can send.** The folder `~/.agent-harness/messages` is closed to other users. From another
   machine, whoever can log in to your account over SSH can send. A machine that you asked something
-  can answer without that: up to 10 answers to one question. Link only machines that you trust.
+  can answer without that; up to 10 answers to one question are fetched. Link only machines that you trust.
 - **A session with fewer permissions can ask one with more.** Codex runs shell commands in a sandbox,
   but sending works from inside it, also to other projects and linked machines. What the other
   session may do without asking you is decided by its own settings.
@@ -123,7 +123,7 @@ first about anything destructive or outside the project.
 | Length of a message | 8,000 characters; send a file path for more |
 | Answers in one chain | 12, then a person has to continue |
 | Messages from one session to another | 30 per hour |
-| Answers to one question to another machine | 10 |
+| Answers to one question that are fetched from another machine | 10 |
 
 They slow agents down that keep talking to each other. `agent-msg off` stops all messages at once.
 
