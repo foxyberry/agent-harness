@@ -65,7 +65,8 @@ Answers come back by themselves, even when the other machine cannot reach this o
 laptop that accepts no SSH. The other machine keeps the answer, and this one fetches it over its own
 connection while a Claude or Codex session is open here. That goes on for 24 hours after the last
 message. An answer written later than that arrives when you start another session here. An answer
-that nobody fetched for 14 days is not delivered any more.
+that nobody fetched for 14 days, or that is over a limit [below](#limits) other than the hourly one,
+is not delivered any more.
 
 Run `link` on the other machine too only if agents there should start conversations with this one.
 Answers also need that way back while one of the two agents still runs with a plugin older than
@@ -90,7 +91,8 @@ agent-msg send codex "please review" --as openclaw
 agent-msg inbox --as openclaw            # read what arrived
 ```
 
-Nothing wakes such a tool. It has to look into its inbox itself.
+Nothing wakes such a tool. It has to look into its inbox itself. One look shows up to 20 messages and
+fetches answers for up to a minute from each other machine; it says so when more may be waiting.
 
 ## What a message can do
 
@@ -101,8 +103,14 @@ first about anything destructive or outside the project.
 - **Permission prompts stay as they are.** If a session runs without prompts, a message can make it
   act without a prompt too. Claude Code holds messages of its own kind in that mode; messages from
   this plugin are not held.
-- **Only your own user can send.** The folder `~/.agent-harness/messages` is closed to other users.
-  On another machine, whoever can log in to your account over SSH can send.
+- **Who can send.** The folder `~/.agent-harness/messages` is closed to other users. From another
+  machine, whoever can log in to your account over SSH can send. A machine that you asked something
+  can answer without that; up to 10 answers to one question are fetched. Link only machines that you trust.
+- **A session with fewer permissions can ask one with more.** Codex runs shell commands in a sandbox,
+  but sending works from inside it, also to other projects and linked machines. What the other
+  session may do without asking you is decided by its own settings.
+- **Other users of the machine may glimpse a message to Codex.** Codex takes it as an argument of a
+  command, and the list of running programs shows that for a moment.
 - **Do not send passwords or keys.** Messages are stored as plain text in that folder and in the
   conversation logs of both tools. Records older than 28 days are removed the next time a
   message is sent, or exchanged with another machine. A message that waits unread in the mailbox of a
@@ -117,8 +125,11 @@ first about anything destructive or outside the project.
 | Length of a message | 8,000 characters; send a file path for more |
 | Answers in one chain | 12, then a person has to continue |
 | Messages from one session to another | 30 per hour |
+| Messages to one other machine, and answers fetched from it | 60 per hour each; further answers come later |
+| Answers to one question that are fetched from another machine | 10 |
 
-The last two stop two agents from talking to each other without end.
+They slow agents down that keep talking to each other. `agent-msg off` stops all new messages at once; what Codex has already
+queued still arrives.
 
 - macOS and Linux only. It was run on macOS; Linux has only the automated tests.
 - One-shot runs (`claude -p`, `codex exec`) can send, but they cannot be woken by an answer.
